@@ -21,6 +21,7 @@
 import argparse
 import json
 import math
+import os
 import random
 import sys
 import time
@@ -31,6 +32,8 @@ from torch.utils.data import DataLoader
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _compat import load_language_package  # noqa: E402
+
+os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")  # DataLoader workers fork after the tokenizer was used
 
 
 def build_head(args, lang, corpus_for_tiny=None):
@@ -159,14 +162,17 @@ def main():
             (out["loss"] / args.grad_accum).backward()
             run_loss += out["loss"].item()
             run_n += 1
-            if (it + 1) % args.grad_accum == 0:
+            # also step on the last batch of the epoch: otherwise, when len(loader) is not a multiple of
+            # --grad-accum, its gradient leaks into the first step of the next epoch (or is lost after the last one)
+            if (it + 1) % args.grad_accum == 0 or it + 1 == len(loader):
                 torch.nn.utils.clip_grad_norm_(params, args.clip)
                 opt.step()
                 sched.step()
                 opt.zero_grad(set_to_none=True)
                 step += 1
                 if step % args.log_every == 0:
-                    print(f"ep {epoch} step {step}/{total_steps} loss {run_loss / run_n:.4f} lr {sched.get_last_lr()[0]:.2e} {time.time() - t0:.0f}s", flush=True)
+                    mem = f" mem {torch.cuda.max_memory_allocated() / 2**30:.1f}G" if device.type == "cuda" else ""
+                    print(f"ep {epoch} step {step}/{total_steps} loss {run_loss / run_n:.4f} lr {sched.get_last_lr()[0]:.2e} {time.time() - t0:.0f}s{mem}", flush=True)
                     run_loss, run_n = 0.0, 0
                 if step >= total_steps:
                     done = True
