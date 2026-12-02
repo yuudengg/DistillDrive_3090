@@ -79,7 +79,9 @@ lang_packet_cfg = dict(
     num_map=6,
     ego_fut_ts=ego_fut_ts,
     ego_fut_mode=ego_fut_mode,
-    meta_action=dict(dt=0.5, lat_thresh=2.0),
+    # longitudinal thresholds matched to the v100 reason labels (labels: current vs 3 s speed, 0.84 m/s or 25%):
+    # first vs last future step, +10% / -15% -> label agreement 79% -> 87% (MetaActionHead defaults: 2-step mean, +-20%)
+    meta_action=dict(dt=0.5, lat_thresh=2.0, acc_ratio=1.1, dec_ratio=0.85, num_speed_steps=1),
 )
 
 embed_dims = 256
