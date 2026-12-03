@@ -1,7 +1,7 @@
 # DistillDrive → Bench2Drive(CARLA) 폐루프 평가 이식 계획 (초안)
 
 표시: **(확인)** = 코드를 직접 읽거나 실제로 실행해서 검증한 내용, **(추정)** = 확인된 사실을 바탕으로 한 판단, **(잠정 결정)** = 팀이 일단 정한 것, 데이터를 본 뒤 바뀔 수 있음.
-2026-11-27 작성, 2026-12-03 갱신(코드 확인 결과와 잠정 결정 반영, 10·11절 추가).
+2026-11-27 작성, 2026-12-03 갱신(코드 확인 결과와 잠정 결정 반영, 10·11절 추가, 13절 실행 환경).
 관련 코드: `/workspace/yujung/Bench2Drive`(`0.0.4`, `55831bf`), `/workspace/yujung/Bench2DriveZoo`(`uniad/vad`, `498c1f7`). 학습 데이터는 아직 안 받음.
 아래 경로는 따로 적지 않으면 `Bench2DriveZoo/` 기준이다. `B2D_vad_dataset.py` = `mmcv/datasets/B2D_vad_dataset.py`, VAD config = `adzoo/vad/configs/VAD/VAD_base_e2e_b2d.py`.
 
@@ -73,7 +73,7 @@ DistillDrive 자체의 기존 3단계(teacher → 인식(stage1) → 증류(stag
 3. ~~map_annos 생성 방법~~ → `gengrate_map()` 재사용(1절, 10.3). DistillDrive `map_annos` 형식으로 옮기는 변환기는 아직 없음.
 4. 실제 데이터 없이는 프레임 수/학습 시간을 정확히 계산할 수 없음.
 5. nuScenes 백본 가중치 전이 시 실제 성능 차이 — 실험 전까진 추정일 뿐.
-6. ~~`carla`와 DistillDrive를 한 환경에서 import~~ → **해결(확인, 2026-12-03)**. PyPI에 `carla==0.9.15` py3.8 휠(`cp38-manylinux_2_27`)이 있다. 새 환경 `/workspace/yujung/envs/dd_carla38`(기존 `.venv`는 그대로, 그 site-packages를 `.pth`로 읽기만 하고 carla만 새로 설치, 172MB)에서 `import carla`(0.9.15)와 torch 1.13.0+cu116, mmcv 1.7.1, mmdet 2.28.2, `projects.mmdet3d_plugin` import가 한 프로세스에서 된다(CPU에서만 확인). 그래서 py3.7 환경은 만들 필요 없음. **남은 일**: leaderboard/scenario_runner 의존성(`py-trees==0.8.3`, `networkx==2.2`, `Shapely==1.7.1`, `numpy==1.18.4` 등, `Bench2Drive/leaderboard/requirements.txt`, `scenario_runner/requirements.txt`)을 이 환경에 넣어야 하는데, 고정 버전이 DistillDrive 쪽(numpy 등)과 겹칠 수 있어 설치 전에 충돌 확인 필요. Zoo의 자체 `mmcv` 패키지는 진짜 mmcv와 이름이 겹치므로 agent는 Zoo를 sys.path에 넣지 않고 PID/route planner 파일만 경로로 읽는다.
+6. ~~`carla`와 DistillDrive를 한 환경에서 import~~ → **해결(확인, 2026-12-03)**. PyPI에 `carla==0.9.15` py3.8 휠(`cp38-manylinux_2_27`)이 있다. 새 환경 `/workspace/yujung/envs/dd_carla38`(기존 `.venv`는 그대로, 그 site-packages를 `.pth`로 읽기만 하고 carla만 새로 설치, 172MB)에서 `import carla`(0.9.15)와 torch 1.13.0+cu116, mmcv 1.7.1, mmdet 2.28.2, `projects.mmdet3d_plugin` import가 한 프로세스에서 된다(CPU에서만 확인). 그래서 py3.7 환경은 만들 필요 없음. leaderboard 의존성은 13절대로 설치 완료. Zoo의 자체 `mmcv` 패키지는 진짜 mmcv와 이름이 겹치므로 agent는 Zoo를 sys.path에 넣지 않고 PID/route planner 파일만 경로로 읽는다.
 7. CARLA 이미지 JPEG 압축 → **잠정: Zoo와 같게 품질 20으로 압축**(`vad_b2d_agent.py:277-282`). agent 옵션 `DD_JPEG_QUALITY`(기본 20, 0이면 끔). **Bench2Drive 데이터를 받으면 학습 이미지의 실제 압축 조건(형식, 품질)을 다시 확인하고 이 값을 맞춘다.** 참고: VAD는 RGB로 바꾼 배열을 그대로 `cv2.imencode`에 넣는데(채널 순서가 뒤바뀐 채 인코딩), agent는 BGR 그대로 인코딩한다(디스크의 jpg 파일과 같은 방식).
 
 ## 9. 결정 사항 (잠정, 2026-12-03)
@@ -137,7 +137,42 @@ DistillDrive 자체의 기존 3단계(teacher → 인식(stage1) → 증류(stag
 - 이미지는 BGR 그대로 넣음(학습 때 `mmcv.imread`가 BGR로 읽고 `NormalizeMultiviewImage(to_rgb=True)`가 RGB로 바꿈).
 - 이미지: CARLA BGR → JPEG 품질 20 왕복(`DD_JPEG_QUALITY`, 0이면 끔) → 모델.
 - 모델 생성은 `tools/test.py:22`와 같은 `mmdet.models.build_detector`(DistillDrive 환경에 mmdet3d는 없음).
-- 첫 실행 전에 확인할 것: leaderboard 의존성 설치(8절 6), `Collect` 키 구성, route planner 기준 좌표(fsolve) 이식.
+- 첫 실행 전에 확인할 것: `Collect` 키 구성, route planner 기준 좌표(fsolve) 이식. (leaderboard 의존성은 설치됨, 13절)
+
+## 13. 실행 환경 `dd_carla38` (2026-12-03 설치, CPU에서 import만 확인)
+
+경로 `/workspace/yujung/envs/dd_carla38` (Python 3.8.20, uv venv).
+- DistillDrive `.venv`는 수정하지 않는다. `site-packages/zz_distilldrive_venv.pth`가 `.venv`의 site-packages를 읽기 전용으로 붙인다. 이 환경에 직접 설치한 패키지가 `.venv`보다 먼저 보이므로, `.venv`에 이미 있는 패키지는 옛 버전으로 덮지 않는다.
+- 설치는 모두 `uv pip install --no-deps`, 하나씩.
+
+| 패키지 | 요구 (leaderboard / scenario_runner requirements.txt) | 설치 전 보이던 버전 | 조치 → 최종 버전 |
+|---|---|---|---|
+| carla | (egg, py3.7) | - | PyPI 휠 cp38 설치 → **0.9.15** (12-03 앞서 설치) |
+| numpy | 1.18.4 | 1.23.5 (.venv) | **설치 안 함** (DistillDrive 것 사용) |
+| opencv-python | 4.2.0.32 | 4.8.1.78 (.venv) | **설치 안 함** (옛 버전으로 덮으면 DistillDrive cv2가 바뀜, import 문제 없음) |
+| Shapely | 1.7.1 | 1.8.5 (.venv) | **설치 안 함** (같은 이유) |
+| matplotlib | 무고정 | 3.5.2 (.venv) | 그대로 |
+| requests | 무고정 | 2.28.1 (.venv) | 그대로 |
+| pexpect | 무고정 | 4.9.0 (.venv) | 그대로 |
+| psutil | 무고정 | 7.2.2 (.venv) | 그대로 |
+| six | 무고정 | 1.17.0 (.venv) | 그대로 |
+| dictor | 무고정 | - | 0.1.12 |
+| ephem | 무고정 | - | 4.2.1 |
+| networkx | 2.2 | - | 2.2 |
+| py-trees | 0.8.3 | - | 0.8.3 |
+| pygame | 무고정 | - | 2.6.1 |
+| simple-watchdog-timer | 무고정 | - | 0.1.1 |
+| tabulate | 무고정 | - | 0.9.0 |
+| transforms3d | 무고정 | - | 0.4.2 |
+| xmlschema | 1.0.18 | - | 1.0.18 |
+| pydot | (py-trees 의존성) | - | 2.0.0 — import 에러로 추가, carla015와 같은 버전 |
+| elementpath | (xmlschema 의존성) | - | 1.3.3 — import 에러로 추가, carla015와 같은 버전 |
+
+- `uv pip check`는 numpy, pyparsing, setuptools, decorator가 없다고 나오지만, 이 검사가 `.pth`로 붙인 `.venv`를 안 보기 때문이다. 실제로는 `.venv`의 numpy 1.23.5, pyparsing 3.1.4, setuptools 75.3.4, decorator 5.3.1이 import된다.
+- import 확인(PYTHONPATH = DistillDrive 루트, `$CARLA_ROOT/PythonAPI`, `$CARLA_ROOT/PythonAPI/carla`, `Bench2Drive/leaderboard`, `leaderboard/team_code`, `scenario_runner`. `run_evaluation.sh`의 py3.7 egg 경로는 빼야 함):
+  - `leaderboard.leaderboard_evaluator`, `scenarios.scenario_manager`, `scenarios.route_scenario`, `autoagents.autonomous_agent`, `autoagents.agent_wrapper`, `envs.sensor_interface`, `utils.statistics_manager`, `utils.route_parser`, `srunner.scenariomanager.carla_data_provider`, `srunner.tools.route_manipulation`, `agents.navigation.global_route_planner`, `srunner.scenarios.*`·`leaderboard.scenarios.*` 전부 OK.
+  - 같은 프로세스에서 torch 1.13.0+cu116, mmcv 1.7.1, mmdet 2.28.2, `projects.mmdet3d_plugin`, carla 0.9.15, `tools/carla/distilldrive_b2d_agent.py`(모듈 import만) OK.
+- CARLA 서버 연결, GPU, 실제 경로 실행은 아직 안 해 봄.
 
 ---
 
