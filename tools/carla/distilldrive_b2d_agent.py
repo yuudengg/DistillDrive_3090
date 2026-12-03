@@ -22,6 +22,7 @@ Remaining checks before the first run (see PORTING_PLAN.md 14-15):
 """
 import importlib.util
 import math
+import time
 import os
 import sys
 from pathlib import Path
@@ -326,9 +327,13 @@ class DistillDriveAgent(autonomous_agent.AutonomousAgent):
         pos, compass, speed, T_global = self._pose(input_data)
         cmd, raw_cmd, target = self._command(pos, compass)
 
-        inferred = False
+        inferred, t_infer_ms = False, None
         if self.last_traj is None or self.step % INFER_EVERY == 0:
+            torch.cuda.synchronize()
+            t0 = time.perf_counter()
             self.last_traj = self._infer(input_data, cmd, T_global)
+            torch.cuda.synchronize()
+            t_infer_ms = (time.perf_counter() - t0) * 1000.0
             self.last_T_global, self.last_cmd, inferred = T_global, cmd, True
         traj = self._held_traj(T_global)
 
@@ -341,7 +346,9 @@ class DistillDriveAgent(autonomous_agent.AutonomousAgent):
         control.steer = float(np.clip(steer, -1, 1))
         control.throttle = float(np.clip(throttle, 0, 0.75))
         control.brake = float(np.clip(brake, 0, 1))
-        self.log.append(dict(step=self.step, inferred=inferred, cmd=cmd, raw_cmd=raw_cmd, speed=speed,
+        self.log.append(dict(step=self.step, wall=time.time(), inferred=inferred, t_infer_ms=t_infer_ms, cmd=cmd,
+                             raw_cmd=raw_cmd, speed=speed, pos=[float(pos[0]), float(pos[1])], compass=float(compass),
+                             lidar_xy=T_global[:2, 3].tolist(), target=np.asarray(target).tolist(),
                              traj=traj.tolist(), steer=control.steer, throttle=control.throttle, brake=control.brake))
         return control
 
