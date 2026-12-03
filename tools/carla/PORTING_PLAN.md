@@ -1,7 +1,7 @@
 # DistillDrive → Bench2Drive(CARLA) 폐루프 평가 이식 계획 (초안)
 
 표시: **(확인)** = 코드를 직접 읽거나 실제로 실행해서 검증한 내용, **(추정)** = 확인된 사실을 바탕으로 한 판단, **(잠정 결정)** = 팀이 일단 정한 것, 데이터를 본 뒤 바뀔 수 있음.
-2026-11-27 작성, 2026-12-03 갱신(코드 확인 결과와 잠정 결정 반영, 10·11절 추가, 13절 실행 환경, 14절 입력 키, 15절 첫 실행 계획).
+2026-11-27 작성, 2026-12-03 갱신(코드 확인 결과와 잠정 결정 반영, 10·11절 추가, 13절 실행 환경, 14절 입력 키, 15절 첫 실행 계획, 16절 첫 실행 결과, 17절 GNSS, 18절 추론 시간 측정 계획).
 관련 코드: `/workspace/yujung/Bench2Drive`(`0.0.4`, `55831bf`), `/workspace/yujung/Bench2DriveZoo`(`uniad/vad`, `498c1f7`). 학습 데이터는 아직 안 받음.
 아래 경로는 따로 적지 않으면 `Bench2DriveZoo/` 기준이다. `B2D_vad_dataset.py` = `mmcv/datasets/B2D_vad_dataset.py`, VAD config = `adzoo/vad/configs/VAD/VAD_base_e2e_b2d.py`.
 
@@ -235,6 +235,58 @@ CUDA_VISIBLE_DEVICES=0 /workspace/yujung/envs/dd_carla38/bin/python leaderboard/
 2. **주의**: evaluator는 에러로 끝나면 `-graphicsadapter=0`이 들어간 프로세스를 사용자 구분 없이 `kill -9`하려고 한다(`leaderboard_evaluator.py:500-503`). 권한상 다른 사람 프로세스는 죽지 않겠지만, 같은 GPU에서 내 다른 CARLA가 돌고 있으면 같이 죽는다. `tools/clean_carla.sh`는 `killall -9 -r CarlaUE4-Linux`라서 쓰지 않는다.
 3. 메인 DistillDrive 폴더를 `exp/carla-smoke-test`로 체크아웃해도 되는지(작업 중인 변경 없음 확인).
 4. 결과를 볼 곳: `result.json`의 `_checkpoint.records[0]`(점수, 벌점, 상태), agent 로그의 `inferred` 간격(10틱), `raw_cmd`/`cmd`, 첫 몇 번의 `traj`가 앞쪽(y>0)을 향하는지.
+
+## 16. CARLA 첫 실행 결과 (2026-12-03 12:30~12:36)
+
+worktree `/workspace/yujung/DistillDrive_carla_wt`(exp/carla-smoke-test, 빌드된 `.so`와 `data/`는 메인 폴더로 심볼릭 링크), `tools/carla/run_first.sh`, Town01 route 28035(`tools/carla/routes/route_28035.xml`), E 시드 0. 결과: `work_dirs/carla/first_run/`(`result.json`, `distilldrive_agent_log.json`, `gpu_apps.csv`, `run.log`).
+
+**목표 달성**: agent 에러 없이 끝까지 돌고 점수가 계산됨. evaluator 종료 코드 0, traceback 없음. route 상태 `Failed - TickRuntime`은 4,000틱(게임 200초) 상한에 걸린 것(`scenario_manager.py:182`)이지 agent 에러가 아님.
+
+| 항목 | 값 |
+|---|---|
+| Driving Score / Route Completion / Infraction penalty | 17.31 / 79.31% (경로 120.8m) / 0.218 |
+| 충돌 | 차량 2회(같은 차량), 펜스 1회 |
+| 차선 이탈 | 6.47m (6.75%) |
+| 신호·정지 표지 위반 | 0 |
+| 시간 | 게임 200.05초 / 실제 305.3초 (비율 0.655) |
+| GPU 메모리 최대 (1초 샘플) | CARLA 7,545MiB, E(python) 3,424MiB, 합계 약 11GB |
+| 추론 1회 | 첫 번째 1,605ms(워밍업), 이후 평균 262ms (중앙값 261, p90 267, 최대 308) |
+| 틱당 시간 | 추론 없는 틱 49ms, 추론 틱 311ms, 전체 평균 76ms. 추론 400회 모두 정확히 10틱 간격 |
+
+- **행동**: 시간의 88%를 정지(speed < 0.1m/s, 최고 6.7m/s). 추론의 52%가 3초 이동 2m 미만 계획(중앙값 0.2m). 첫 궤적은 +y(앞)로 17m라 좌표 방향은 맞음. nuScenes 가중치를 그대로 쓴 결과라 성능 판단용 아님.
+- **자세(GNSS + 나침반)**: 10틱(0.5초) 이동량 / (속도 × 0.5초) 중앙값 1.08(p5 0.47, p95 1.70). 정지 중에도 위치가 틱마다 중앙값 0.94m(p95 1.9m) 튐 → 틱 단위 이동량은 GNSS 잡음에 묻힘. 나침반은 정지 중 변화 0.0001°. 이동 방향과 나침반 방향 차이 중앙값 15.7°(p95 54°, 위치 잡음 탓으로 보임). 17절 참고.
+- **명령**: LANEFOLLOW(4)→2가 3,276틱, RIGHT(2)→0이 724틱. step 246에서 목표점이 정면 28.7m인데 RIGHT가 나옴(14절 ②의 뜻 차이 실제 사례).
+- **경고**: fsolve "iteration is not making good progress"(VAD와 같은 계산, 경로 추종은 정상), mmdet `pretrained` deprecated(동작 무관).
+- 실행 전 확인: GPU 405MiB(guest 원격 데스크톱만), CarlaUE4 프로세스 없음(다른 사용자·yujung 모두), 포트 2000/8000 비어 있음. 실행 후 CARLA(PID 114637)는 evaluator가 종료 시 정리, 남은 프로세스 없음.
+
+## 17. GNSS 잡음 (2026-12-03, 코드만 읽음)
+
+| 질문 | 답 | 근거 |
+|---|---|---|
+| 리더보드 GNSS 센서에 잡음 설정이 있나 | **있음.** 위도·경도·고도 표준편차 0.000005°, 편향 0. 위도 0.000005° ≈ 0.56m라 첫 실행에서 본 틱당 약 0.9m 흔들림과 맞음. IMU에도 가속도·자이로 잡음(0.001, z 가속도 0.015)이 있고 나침반 잡음 설정은 없음 | `Bench2Drive/leaderboard/leaderboard/autoagents/agent_wrapper.py:207-213`(GNSS), `:220-226`(IMU) |
+| Zoo VAD agent가 GNSS 잡음을 거르나 | **안 거름.** 매 틱 GNSS를 `gps_to_location`으로 바꿔 그대로 씀(can_bus 위치, ego2world, route planner) | `Bench2DriveZoo/team_code/vad_b2d_agent.py:284-292`, `:336-337`, `:375-379`; `team_code/planner.py:83-118`(route planner도 그대로) |
+| B2D 학습 데이터의 자차 위치·자세는 정답인가 GNSS인가 | **둘 다 있음.** (a) `sensors.LIDAR_TOP.world2lidar` = lidar 액터의 `get_transform()` → **시뮬레이터 정답**. VAD 학습은 이걸로 `lidar2global`, 정답 궤적, 지도 자르기를 함. (b) anno의 `x`, `y`, `theta` = `tick_data['pos']`, `compass` → 이름상 GNSS(`_get_position`)·나침반 값. 데이터 수집에도 같은 GNSS 잡음 설정을 씀. 단, 공개된 `data_collect.py`에는 `tick_data['pos']`를 채우는 줄이 없어 (b)의 정확한 출처는 코드만으로 확정 못 함 | `Bench2Drive/tools/data_collect.py:1115-1121`(world2lidar), `:793-799`(x, y, theta), `:699-702`(`_get_position`), `:362-368`(수집 때 GNSS 잡음); `Bench2DriveZoo/mmcv/datasets/B2D_vad_dataset.py:180`(lidar2global ← world2lidar), `:160-161`(ego_yaw/translation ← anno) |
+| 센서만 쓰는 필터(칼만 필터, 속도계·나침반 보정)가 규칙상 허용되나 | **허용으로 판단.** Bench2Drive 규칙은 "허용 센서 + 상위 명령만 입력"이고, SENSORS 트랙 허용 센서에 GPS, IMU, 속도계가 들어 있음. 이 센서값만으로 agent 안에서 계산하는 필터는 입력 제한에 걸리지 않음. 필터를 금지하는 명시 조항은 찾지 못함(명시적으로 허용한 문장도 없음) | `Bench2Drive/docs/anno.md:7`, `leaderboard/leaderboard/autoagents/autonomous_agent.py:54-55`, `agent_wrapper.py:40-49`(`SENSORS_LIMITS`) |
+
+**뜻**: DistillDrive를 B2D로 학습하면 `T_global`은 (a) 정답 자세로 학습하게 되는데(VAD와 같은 구조), 평가 때는 잡음 있는 GNSS로 만든다. 학습–평가 차이를 줄이는 방법 후보: ① 평가 때 속도계 + 나침반(+IMU)으로 GNSS를 거르는 필터(예: 속도·방향으로 예측하고 GNSS로 보정하는 칼만 필터), ② 학습 때 `T_global`에 같은 크기의 잡음을 넣기. 첫 실행 로그(`distilldrive_agent_log.json`의 pos, speed, compass)로 필터를 오프라인에서 먼저 시험해 볼 수 있다.
+
+## 18. 추론 262ms 나눠 재기 계획 (아직 실행 안 함)
+
+**재는 구간** (`_infer` 안, 각 구간 앞뒤로 `torch.cuda.synchronize()` 후 `time.perf_counter()`):
+
+| # | 구간 | 지금 코드 | 비고 |
+|---|---|---|---|
+| 1 | JPEG 왕복 | `jpeg_roundtrip` × 6장 (1600x900, q20) | CPU. `DD_JPEG_QUALITY=0`과 비교 |
+| 2 | 전처리 | `self.pipeline(results)`: ResizeCropFlipImage(PIL resize/crop), NormalizeMultiviewImage, Adaptor, Collect | CPU |
+| 3 | collate + GPU 전송 | `collate` + `scatter` | img 1×6×3×256×704 float32 ≈ 13MB |
+| 4 | 모델 | `self.model(return_loss=False, ...)` | 필요하면 `extract_feat`(backbone+neck)과 head로 한 번 더 나눔 |
+| 5 | 후처리 | `final_planning` 꺼내기, `to_positions`, (2안 자리) | CPU, 매우 작을 것으로 예상 |
+
+**방법**
+- agent에 `DD_PROFILE=1`일 때만 구간별 시간을 로그에 남기는 옵션을 넣는다(기본 꺼짐, 결과 동작은 그대로).
+- 같은 route 28035로 1회 실행. 처음 3회는 워밍업이라 빼고 나머지의 평균·중앙값·p90.
+- 비교 기준: nuScenes 데이터로 잰 E 추론(이전 feasibility 측정, repo 정밀도 약 91ms, 다만 그때는 matmul 패치 등 조건이 다를 수 있음). 모델 구간이 이보다 훨씬 크면 CARLA와 GPU를 같이 쓰는 영향(CARLA 렌더링과 경쟁)으로 본다.
+- 확인할 가설: (a) CPU 쪽(JPEG + PIL resize 6장)이 큰 몫, (b) CARLA와 GPU 경쟁, (c) `InstanceQueue.prepare_motion` 원본 broadcast(900×900×256) 경로가 matmul 패치 없이 돌아서 느림(feasibility 기록상 matmul로 바꾸면 약 −10.6ms).
 
 ---
 
