@@ -11,6 +11,8 @@
 Conversion and label checks are NOT done here: they come from convert_kaggle_labels.py (one set of rules):
     12-class mapping, reason = longitudinal reason (+ lateral reason when not straight),
     REJECT unknown / second person / lateral vs command / pedestrian-crossing accelerate / invalid.
+    --keep-unknown keeps the "unknown" reasons (proposal 1): give it for the train AND the test split.
+    Each row also carries current_speed (m/s) and command: the text route puts them in the LM input.
 This script adds what the training split needs on top of that:
   3. with --pkl, rows whose 6-step future is cut by the scene end (gt_ego_fut_masks < 1) are dropped:
      the padded (0,0) future makes a moving car look like it stops.
@@ -115,13 +117,13 @@ def hist(rows, meta_spec):
     return {meta_spec.meta_name(m): c[m] for m in sorted(c)}
 
 
-def load_rows(paths, lang):
+def load_rows(paths, lang, keep_unknown=False):
     """label json(s) -> convert_kaggle_labels rules. Later files win on duplicate tokens."""
     raw = {}
     for p in paths:
         raw.update(ck.load_labels(p)[0])
     label_model = "kaggle:" + "+".join(Path(p).stem for p in paths)
-    rows, rejected, _ = ck.convert(raw, lang, label_model)
+    rows, rejected, _ = ck.convert(raw, lang, label_model, keep_unknown)
     for r in rows:
         r["city"] = raw[r["sample_token"]].get("city")
     flags = Counter(f for r in rejected for f in r["flags"])
@@ -154,6 +156,7 @@ def main():
     ap.add_argument("--val-ratio", type=float, default=0.2)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--reset-speed", type=float, default=0.5, help="no --pkl: speed jump that marks a new scene")
+    ap.add_argument("--keep-unknown", action="store_true", help='keep "unknown" reasons in train / val (proposal 1)')
     args = ap.parse_args()
     if args.val_labels and not args.pkl:
         ap.error("--val-labels needs --pkl (to drop cut-future frames and check tokens)")
@@ -163,7 +166,7 @@ def main():
 
     meta_spec = import_module(lang.__name__ + ".meta_spec")
 
-    raw, rows, dropped = load_rows(args.labels, lang)
+    raw, rows, dropped = load_rows(args.labels, lang, args.keep_unknown)
 
     if args.pkl:
         scenes, cut = scene_of(args.pkl)
@@ -182,7 +185,7 @@ def main():
 
     if args.val_labels:
         print("[split] val = --val-labels (no split of --labels)")
-        _, val, v_dropped = load_rows(args.val_labels, lang)
+        _, val, v_dropped = load_rows(args.val_labels, lang, args.keep_unknown)
         val = attach_scenes(val, scenes, cut)
         overlap = {r["scene_token"] for r in rows} & {r["scene_token"] for r in val}
         if overlap:

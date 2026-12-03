@@ -12,7 +12,8 @@ Contract for callers (A's trigger code):
   * no gradient flows out of this module
 
 scene_input = one sample of a LangPacketBuilder packet (packet.split_packet), the same for both routes:
-    "traj"       : [T, 2] float   1st-pass trajectory (positions)               text + embed route
+    "traj"       : [T, 2] float   1st-pass trajectory (positions)               embed route
+    "speed" / "command"          current speed (m/s) / route command (0 R, 1 L, 2 S)   text route
     "agent_xy" / "agent_labels" / "agent_conf"   detected agents               text route
     "scene" / "scene_mask" / "scene_type"        projected scene tokens        embed route
     "meta_action": rule meta-action (fallback when the LM output cannot be parsed)
@@ -111,7 +112,8 @@ class HFLanguageModule(LanguageModuleBase):
 
     scene_input is the same per-sample packet dict for both routes (split_packet output), so A never changes:
       embed checkpoint : scene / scene_mask / scene_type / traj are projected into the LM
-      text checkpoint  : scene_input["text"] if given, else built here from traj / agent_xy / agent_labels / agent_conf
+      text checkpoint  : scene_input["text"] if given, else built here from speed / command / agent_xy / agent_labels /
+                         agent_conf (no future trajectory since 2026-12-03)
     """
 
     def __init__(

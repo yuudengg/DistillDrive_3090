@@ -69,6 +69,9 @@ def test_consistency_and_validation():
     left_slow = 6  # left(1)*4 + decelerate(2)
     assert prompt.action_consistency("Turn left while slowing down for the crossing pedestrian.", left_slow) == 1.0
     assert prompt.action_consistency("Go straight because the road is clear.", left_slow) == 0.0
+    straight_keep = 2 * 4 + 1
+    # "ahead" alone (object position) does not count as going straight any more
+    assert prompt.action_consistency("Keeping a steady speed with a car 10m ahead.", straight_keep) == 0.5
     assert prompt.validate_reason("Slowing down because a pedestrian is crossing ahead.")
     assert not prompt.validate_reason("In the image there is a car.")
     assert not prompt.validate_reason("ok")

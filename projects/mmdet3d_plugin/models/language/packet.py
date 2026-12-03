@@ -95,6 +95,7 @@ class LangPacketBuilder(nn.Module):
         plan_cls,  # [B, 1, 3*ME]
         cmd=None,  # [B, 3] gt_ego_fut_cmd; if None the globally best mode is used
         map_feat=None,  # [B, M', D]
+        ego_speed=None,  # [B] current speed in m/s (metas["ego_status"][:, 6]); None -> NaN ("unknown" in the text)
     ) -> Dict[str, torch.Tensor]:
         bs, n_agent, dim = agent_feat.shape
         device = agent_feat.device
@@ -150,6 +151,13 @@ class LangPacketBuilder(nn.Module):
             ]
         ).to(device)[None].expand(bs, -1)
 
+        # ---------- what the LM's text input needs besides the agents: route command + current speed ----------
+        command = cmd.argmax(dim=-1).long() if cmd is not None else torch.full((bs,), -1, dtype=torch.long, device=device)
+        if ego_speed is None:
+            speed = torch.full((bs,), float("nan"), device=device)
+        else:
+            speed = torch.as_tensor(ego_speed, dtype=torch.float32, device=device).detach().reshape(bs)
+
         return {
             "scene": scene.to(self.store_dtype),
             "scene_mask": scene_mask,
@@ -160,6 +168,8 @@ class LangPacketBuilder(nn.Module):
             "agent_xy": xy.float(),  # [B, K, 2]
             "agent_labels": lab.long(),  # [B, K]
             "agent_conf": top_conf.float(),  # [B, K]
+            "command": command,  # [B] 0 right, 1 left, 2 straight (-1: no command given)
+            "speed": speed.float(),  # [B] m/s (NaN: not given)
         }
 
 

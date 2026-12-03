@@ -74,13 +74,17 @@ class ReasonPacketDataset(Dataset):
 
 
 class ReasonTextDataset(Dataset):
-    """Text route: label jsonl rows + scene sentences built from the nuScenes info pkl (GT boxes, GT ego future).
+    """Text route: label jsonl rows + scene sentences (prompt.scene_text_from_info): current speed, route command, GT boxes.
 
     No packets / driving model needed, so the LM can be trained before the packet hook is in place.
+    The GT future trajectory is not in the sentence (with_path=True brings the old format back for an ablation).
+    speed: info['ego_status'][6] if the pkl has it, else the label row's "current_speed" (both m/s, same value).
+    command: info['gt_ego_fut_cmd'], else the label row's "command".
     pred_meta_action == gt here (there is no 1st-pass trajectory in this source).
     """
 
-    def __init__(self, label_file: str, info_pkl: str, validate: bool = True, max_samples: int = None, object_topn: int = 8):
+    def __init__(self, label_file: str, info_pkl: str, validate: bool = True, max_samples: int = None, object_topn: int = 8,
+                 with_path: bool = False):
         import pickle
 
         by_token = {}
@@ -89,7 +93,7 @@ class ReasonTextDataset(Dataset):
                 data = pickle.load(f)
             infos = data["infos"] if isinstance(data, dict) else data
             by_token.update({info["token"]: info for info in infos})
-        rows, texts, n_missing, n_bad = [], {}, 0, 0
+        rows, texts, n_missing, n_bad, n_no_speed = [], {}, 0, 0, 0
         with open(label_file, "r", encoding="utf-8") as f:
             for line in f:
                 row = json.loads(line)
@@ -100,12 +104,18 @@ class ReasonTextDataset(Dataset):
                 if validate and not validate_reason(row["reason"]):
                     n_bad += 1
                     continue
-                texts[row["sample_token"]] = scene_text_from_info(info, topn=object_topn)
+                speed = row.get("current_speed")
+                if info.get("ego_status") is None and speed is None:
+                    n_no_speed += 1
+                texts[row["sample_token"]] = scene_text_from_info(
+                    info, speed=speed, command=row.get("command"), topn=object_topn, with_path=with_path)
                 rows.append(row)
         if max_samples:
             rows = rows[:max_samples]
         self.rows, self.texts = rows, texts
         self.stats = dict(kept=len(rows), missing_info=n_missing, invalid_reason=n_bad)
+        if n_no_speed:  # labels made before current_speed was carried over: rerun prepare_reason_labels.py
+            self.stats["no_speed"] = n_no_speed
 
     def __len__(self):
         return len(self.rows)

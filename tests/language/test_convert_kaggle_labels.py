@@ -43,6 +43,22 @@ def test_convert_and_checks():
     assert warns["warn"] == ["straight_turn_stop", "evidence_conflict"]
 
 
+def test_keep_unknown_and_input_fields():
+    labels = {
+        "unk": row("straight", "stop", "The reason is unknown from the visible scene.", current_speed=0.0),
+        "ok": row("turn left", "decelerate", "The ego vehicle slows down for the turn.", "The navigation directs a left turn.",
+                  command="turn left", current_speed=4.16),
+    }
+    rows, rejected, warns = convert(labels, lang, label_model="kaggle:test", keep_unknown=True)
+    by = {r["sample_token"]: r for r in rows}
+    assert not rejected and set(by) == {"unk", "ok"}
+    assert warns["unk"] == ["unknown_reason"]  # kept, reported only (no reason_off_action for unknown)
+    assert by["ok"]["current_speed"] == 4.16 and by["ok"]["command"] == "turn left"
+    assert by["unk"]["current_speed"] == 0.0
+    rows, rejected, _ = convert(labels, lang, label_model="kaggle:test")  # default: still rejected
+    assert [r["sample_token"] for r in rejected] == ["unk"]
+
+
 def test_diff_and_missing(tmp_path):
     old = {"t1": row("turn right", "stop", "x"), "t2": row("straight", "stop", "x")}
     new = {"t1": row("turn left", "stop", "x"), "t2": row("straight", "stop", "x"), "t3": row("straight", "stop", "x")}

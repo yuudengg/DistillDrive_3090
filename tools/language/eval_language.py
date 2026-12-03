@@ -16,6 +16,13 @@ Reported
                   lm_meta_macro_acc = mean per-class recall over the GT classes present (majority-class guessing
                   scores 1/#classes here, not the majority share); lm_meta_pred_hist / gt_hist show where it collapses
   text route (--pkl): meta_acc_12 / meta_acc_lateral are left out, the input meta-action IS the GT there
+  unknown       : rows whose label reason says "unknown" (labels prepared with --keep-unknown)
+                  unknown_recall      = generated also says unknown on those rows (1 - recall = made-up reasons)
+                  unknown_false_rate  = generated says unknown although the label gives a reason
+  rule vs LM    : (--rule-packets DIR, text route + --predict-action) the rule meta-action of the driving model's
+                  1st-pass trajectory (packet "meta_action", e.g. the E model's dump) vs the LM's own action,
+                  on the same samples:  rule_meta_acc_12 / lm_meta_acc_12_same  (+ macro).  LM higher -> the language
+                  feedback knows something the trajectory does not.
 """
 import argparse
 import json
@@ -67,7 +74,11 @@ def main():
     ap.add_argument("--batch-size", type=int, default=16)
     ap.add_argument("--max-new-tokens", type=int, default=48)
     ap.add_argument("--max-samples", type=int, default=None)
+    ap.add_argument("--rule-packets", default=None,
+                    help="packet dir of a driving model (e.g. E): compare its rule meta-action with the LM's (text route)")
     args = ap.parse_args()
+    if args.rule_packets and not (args.pkl and args.predict_action):
+        ap.error("--rule-packets compares against the LM's own action: use it with --pkl and --predict-action")
     if bool(args.packets) == bool(args.pkl):
         ap.error("give exactly one of --packets (embedding route) or --pkl (text route)")
 
@@ -101,6 +112,8 @@ def main():
 
     rows, rl, cons, valid, acc12, acc_lat, lm_acc, parse_fail = [], [], [], [], [], [], [], []
     cons_gt, per_class, pred_hist, gt_hist = [], defaultdict(list), Counter(), Counter()
+    unk_hit, unk_false = [], []  # label unknown -> generated unknown? / label known -> generated unknown?
+    rule_acc, lm_same, rule_cls, lm_cls, n_no_rule = [], [], defaultdict(list), defaultdict(list), 0
     for batch in loader:
         preds = head.generate(ds_mod.move_batch(batch, device), max_new_tokens=args.max_new_tokens)
         for i, text in enumerate(preds):
@@ -117,6 +130,19 @@ def main():
                 pred_hist[lang.action_tag(lm_meta) if lm_meta is not None else "parse_fail"] += 1
                 gt_hist[lang.action_tag(gt)] += 1
                 meta = gt if lm_meta is None else lm_meta
+            label_unknown = "unknown" in batch["reason"][i].lower()
+            (unk_hit if label_unknown else unk_false).append(float("unknown" in text.lower()))
+            rule_meta = None
+            if args.rule_packets:
+                pkt_path = Path(args.rule_packets) / f"{batch['sample_token'][i]}.pt"
+                if pkt_path.exists():
+                    rule_meta = int(lang.load_packet(str(pkt_path))["meta_action"])
+                    rule_acc.append(float(rule_meta == gt))
+                    lm_same.append(float(lm_meta == gt))
+                    rule_cls[gt].append(float(rule_meta == gt))
+                    lm_cls[gt].append(float(lm_meta == gt))
+                else:
+                    n_no_rule += 1
             rl.append(rouge_l(batch["reason"][i], text))
             cons.append(lang.action_consistency(text, meta))
             cons_gt.append(lang.action_consistency(text, gt))
@@ -125,7 +151,8 @@ def main():
             acc_lat.append(float(gt // 4 == pr // 4))
             rows.append(dict(sample_token=batch["sample_token"][i], meta_used=lang.action_tag(meta), gt=lang.action_tag(gt),
                              pred=lang.action_tag(pr), label=batch["reason"][i], generated=text,
-                             lm_meta=None if lm_meta is None else lang.action_tag(lm_meta)))
+                             lm_meta=None if lm_meta is None else lang.action_tag(lm_meta),
+                             rule_meta=None if rule_meta is None else lang.action_tag(rule_meta)))
 
     def mean(x):
         return sum(x) / max(len(x), 1)
@@ -139,6 +166,13 @@ def main():
                        parse_fail_rate=mean(parse_fail),
                        lm_meta_per_class={lang.action_tag(k): round(mean(v), 4) for k, v in sorted(per_class.items())},
                        lm_meta_pred_hist=dict(pred_hist.most_common()), gt_hist=dict(gt_hist.most_common()))
+    summary.update(unknown_label_n=len(unk_hit), unknown_recall=mean(unk_hit) if unk_hit else None,
+                   unknown_false_rate=mean(unk_false))
+    if args.rule_packets:
+        summary.update(rule_n=len(rule_acc), rule_missing_packet=n_no_rule,
+                       rule_meta_acc_12=mean(rule_acc), lm_meta_acc_12_same=mean(lm_same),
+                       rule_meta_macro_acc=mean([mean(v) for v in rule_cls.values()]),
+                       lm_meta_macro_acc_same=mean([mean(v) for v in lm_cls.values()]))
     print(json.dumps(summary, indent=2))
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     with open(args.out, "w", encoding="utf-8") as f:

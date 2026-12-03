@@ -22,7 +22,8 @@ train / val are not split here: ReasonTextDataset keeps only the tokens found in
 Checks (REJECT = row left out of training, WARN = report only; the reason sentence is all the LM sees)
   REJECT missing_field     a field needed for the mapping is missing or not a known value
   REJECT invalid_reason    prompt.validate_reason fails (length / banned phrase)
-  REJECT unknown_reason    "unknown" in the reason -> would teach the LM to answer "unknown"
+  REJECT unknown_reason    "unknown" in the reason (--keep-unknown: kept, WARN only). Kept rows teach the LM to say
+                           "unknown" when the scene gives no reason instead of making one up (proposal 1, 2026-12-03)
   REJECT second_person     you / your in the reason
   REJECT lateral_vs_cmd    action goes left while the route command says right (or the reverse)
   REJECT ped_accelerate    accelerate / start moving while the reason says a pedestrian is crossing
@@ -73,14 +74,14 @@ def build_reason(x):
     return " ".join(parts)
 
 
-def check_row(x, reason, meta, lang):
+def check_row(x, reason, meta, lang, keep_unknown=False):
     """-> (reject flags, warn flags)"""
     rej, warn = [], []
     low = reason.lower()
     if not lang.validate_reason(reason):
         rej.append("invalid_reason")
     if "unknown" in low:
-        rej.append("unknown_reason")
+        (warn if keep_unknown else rej).append("unknown_reason")
     if re.search(r"\byou(r|rs|rself)?\b", low):
         rej.append("second_person")
     cmd = COMMAND.get(x.get("command"))
@@ -101,13 +102,16 @@ def check_row(x, reason, meta, lang):
             in_lane.add(obj.group())
     if in_lane & leaving:
         warn.append("evidence_conflict")
-    if lang.action_consistency(reason, meta) == 0:
+    if lang.action_consistency(reason, meta) == 0 and "unknown" not in low:
         warn.append("reason_off_action")
     return rej, warn
 
 
-def convert(labels, lang, label_model):
-    """{token: kaggle row} -> (rows, rejected, warns)   warns = {token: [flags]}"""
+def convert(labels, lang, label_model, keep_unknown=False):
+    """{token: kaggle row} -> (rows, rejected, warns)   warns = {token: [flags]}
+
+    rows also carry the LM's input fields from the label file: current_speed (m/s, = ego_status[6]) and command.
+    """
     rows, rejected, warns = [], [], {}
     for tok, x in labels.items():
         if any(not isinstance(x.get(k), str) for k in REQUIRED) or x["action_lateral"] not in LATERAL \
@@ -118,7 +122,11 @@ def convert(labels, lang, label_model):
         reason = lang.clean_reason(build_reason(x))
         row = {"sample_token": tok, "meta_action": meta, "meta_action_text": lang.action_tag(meta),
                "reason": reason, "label_model": label_model}
-        rej, warn = check_row(x, reason, meta, lang)
+        if isinstance(x.get("current_speed"), (int, float)):
+            row["current_speed"] = float(x["current_speed"])
+        if isinstance(x.get("command"), str):
+            row["command"] = x["command"]
+        rej, warn = check_row(x, reason, meta, lang, keep_unknown)
         if warn:
             warns[tok] = warn
         if rej:
@@ -197,6 +205,7 @@ def main():
     ap.add_argument("--prev", nargs="+", default=None, help="previous version's label files, to list changed / flipped actions")
     ap.add_argument("--pkl", action="append", default=None, help="nuScenes info pkl (repeatable) for the missing-frame check")
     ap.add_argument("--watch", nargs="+", default=[], help="token prefixes to show in the report (regression samples)")
+    ap.add_argument("--keep-unknown", action="store_true", help='keep "unknown" reasons (WARN instead of REJECT)')
     args = ap.parse_args()
 
     lang = load_language_package()
@@ -215,7 +224,7 @@ def main():
         prev_diff = diff_actions(prev, labels)
 
     label_model = "kaggle:" + "+".join(Path(p).stem for p in args.inputs)
-    rows, rejected, warns = convert(labels, lang, label_model)
+    rows, rejected, warns = convert(labels, lang, label_model, args.keep_unknown)
     flags = Counter(f for r in rejected for f in r["flags"]) + Counter(f for w in warns.values() for f in w)
     unknown = defaultdict(lambda: [0, 0])
     for x in labels.values():

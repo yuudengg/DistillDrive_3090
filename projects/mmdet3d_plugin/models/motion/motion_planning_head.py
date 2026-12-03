@@ -577,6 +577,7 @@ class MotionPlanningHead(BaseModule):
                 plan_cls=planning_classification[ref],
                 cmd=metas.get("gt_ego_fut_cmd") if isinstance(metas, dict) else None,
                 map_feat=map_instance_feature_selected,
+                ego_speed=self._ego_speed(metas),
             )
 
         self.instance_queue.cache_motion(instance_feature[:, :num_anchor], det_output, metas)
@@ -652,7 +653,19 @@ class MotionPlanningHead(BaseModule):
             plan_cls=plan_cls,
             cmd=metas.get("gt_ego_fut_cmd") if isinstance(metas, dict) else None,
             map_feat=map_feat,
+            ego_speed=self._ego_speed(metas),
         )
+
+    @staticmethod
+    def _ego_speed(metas):
+        """현재 속도 [B] (m/s) = metas["ego_status"]의 6번째 칸 (CAN bus vx, 라벨 current_speed와 같은 값·단위).
+        없으면 None -> 패킷에 NaN, 언어 입력에는 'speed unknown'."""
+        es = metas.get("ego_status") if isinstance(metas, dict) else None
+        if es is None:
+            return None
+        if not torch.is_tensor(es):
+            es = torch.stack([torch.as_tensor(e) for e in es])
+        return es.reshape(es.shape[0], -1)[:, 6].float()
 
     @staticmethod
     def _scene_input(packet, b):

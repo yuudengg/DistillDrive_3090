@@ -132,37 +132,88 @@ def describe_objects(
 # ----------------------------------------------------------------------------------
 TEXT_PREFIX = "Driving scene:"
 
+# gt_ego_fut_cmd one-hot order (nuscenes_converter.py): 0 right, 1 left, 2 straight
+COMMAND_NAMES = ("turn right", "turn left", "go straight")
+_COMMAND_IDS = {"turn right": 0, "right": 0, "turn left": 1, "left": 1, "straight": 2, "go straight": 2}
 
-def describe_scene(traj: Sequence, xy: Sequence = (), labels: Sequence = (), conf: Optional[Sequence] = None,
-                   topn: int = 8) -> str:
-    """'Planned path (x right, y forward, m, every 0.5s): (0.0,4.1) ... \\nNearby objects: car 12m ahead, 3m left; ...'
 
-    One formatter for both sources so training text (GT pkl) and inference text (driving-model packet) match.
-    traj: [T, 2] positions. labels: class ids or class names. conf None = all detections kept (GT boxes).
+def command_index(cmd) -> Optional[int]:
+    """gt_ego_fut_cmd one-hot [3] / index / label string ('turn left') -> 0 right, 1 left, 2 straight (None if unknown)."""
+    if cmd is None:
+        return None
+    if isinstance(cmd, str):
+        return _COMMAND_IDS.get(cmd.strip().lower())
+    vals = _to_list(cmd)
+    if isinstance(vals, list):
+        if len(vals) == 1:
+            vals = vals[0]
+        elif len(vals) == 3:
+            return int(max(range(3), key=lambda i: float(vals[i]))) if max(float(v) for v in vals) > 0 else None
+        else:
+            return None
+    i = int(vals)
+    return i if 0 <= i < len(COMMAND_NAMES) else None
+
+
+def describe_scene(xy: Sequence = (), labels: Sequence = (), conf: Optional[Sequence] = None, topn: int = 8,
+                   speed: Optional[float] = None, command=None, traj: Optional[Sequence] = None) -> str:
+    """'Ego: speed 4.2 m/s, command turn left\nNearby objects: car 12m ahead, 3m left; ...'
+
+    One formatter for both sources so training text (GT pkl + label) and inference text (driving-model packet) match.
+    The future trajectory is NOT part of the input any more (2026-12-03): the GT future made the action a copy of the
+    input. The LM decides the action from what is known NOW: current speed, route command and the objects around.
+    speed: m/s (ego_status[6]); None / NaN -> 'unknown'.  command: see command_index.
+    labels: class ids or class names. conf None = all detections kept (GT boxes).
+    traj: [T, 2] positions, only for the old input format (ablation); leave None.
     """
-    pts = " ".join(f"({x:.1f},{y:.1f})" for x, y in _to_list(traj))
-    text = f"Planned path (x right, y forward, m, every 0.5s): {pts}"
+    lines = []
+    if traj is not None:
+        pts = " ".join(f"({x:.1f},{y:.1f})" for x, y in _to_list(traj))
+        lines.append(f"Planned path (x right, y forward, m, every 0.5s): {pts}")
+    speed = None if speed is None else float(speed)
+    speed_txt = "unknown" if speed is None or speed != speed else f"{max(speed, 0.0):.1f} m/s"
+    ci = command_index(command)
+    lines.append(f"Ego: speed {speed_txt}, command {COMMAND_NAMES[ci] if ci is not None else 'unknown'}")
     labels = _to_list(labels)
     conf = [1.0] * len(labels) if conf is None else conf
     objects = describe_objects(xy, labels, conf, topn=topn) if labels else None
-    return text + f"\n{_HEADERS['en']['objects']}: {objects or 'none'}"
+    lines.append(f"{_HEADERS['en']['objects']}: {objects or 'none'}")
+    return "\n".join(lines)
 
 
-def scene_text_from_info(info: dict, topn: int = 8) -> str:
-    """Training text from a nuScenes info dict (GT boxes + GT ego future), no driving model needed."""
-    traj, x, y = [], 0.0, 0.0
-    for dx, dy in _to_list(info["gt_ego_fut_trajs"]):  # per-step offsets (nuscenes_converter.py)
-        x, y = x + dx, y + dy
-        traj.append((x, y))
+def scene_text_from_info(info: dict, speed: Optional[float] = None, command=None, topn: int = 8,
+                         with_path: bool = False) -> str:
+    """Training text from a nuScenes info dict (GT boxes), no driving model needed.
+
+    speed: m/s. Taken from info['ego_status'][6] when the pkl has it, else the caller passes it
+           (label 'current_speed' = the same ego_status[6], in m/s).
+    command: info['gt_ego_fut_cmd'] when present (the same command the driving model gets), else the given one.
+    """
+    if info.get("ego_status") is not None:
+        speed = float(_to_list(info["ego_status"])[6])
+    if info.get("gt_ego_fut_cmd") is not None:
+        command = info["gt_ego_fut_cmd"]
+    traj = None
+    if with_path:
+        traj, x, y = [], 0.0, 0.0
+        for dx, dy in _to_list(info["gt_ego_fut_trajs"]):  # per-step offsets (nuscenes_converter.py)
+            x, y = x + dx, y + dy
+            traj.append((x, y))
     valid = _to_list(info.get("valid_flag", [True] * len(info["gt_names"])))
     boxes, names = _to_list(info["gt_boxes"]), _to_list(info["gt_names"])
     keep = [i for i, v in enumerate(valid) if v and names[i] in CLASS_NAMES]
-    return describe_scene(traj, [boxes[i][:2] for i in keep], [names[i] for i in keep], topn=topn)
+    return describe_scene([boxes[i][:2] for i in keep], [names[i] for i in keep], topn=topn,
+                          speed=speed, command=command, traj=traj)
 
 
-def scene_text_from_packet(pkt: dict, topn: int = 8) -> str:
-    """Inference text from one packet (split_packet output): the same fields A already passes as scene_input."""
-    return describe_scene(pkt["traj"], pkt["agent_xy"], pkt["agent_labels"], pkt["agent_conf"], topn=topn)
+def scene_text_from_packet(pkt: dict, topn: int = 8, with_path: bool = False) -> str:
+    """Inference text from one packet (split_packet output): speed / command / detected agents.
+
+    Packets dumped before 2026-12-03 have no 'speed' / 'command' -> 'unknown' (re-dump them).
+    """
+    return describe_scene(pkt["agent_xy"], pkt["agent_labels"], pkt["agent_conf"], topn=topn,
+                          speed=pkt.get("speed"), command=pkt.get("command"),
+                          traj=pkt["traj"] if with_path else None)
 
 
 # ----------------------------------------------------------------------------------
@@ -214,7 +265,8 @@ def validate_reason(reason: str, min_words: int = 4, max_words: int = 60) -> boo
 _LAT_KEYS = {
     "right": ("right",),
     "left": ("left",),
-    "straight": ("straight", "ahead", "forward", "continue", "proceed", "직진", "앞"),
+    # no "ahead": object descriptions ("car 10m ahead") made almost every reason count as going straight
+    "straight": ("straight", "forward", "continue", "proceed", "직진"),
 }
 _LON_KEYS = {
     "accelerate": ("accelerat", "speed up", "speeding up", "faster", "가속"),

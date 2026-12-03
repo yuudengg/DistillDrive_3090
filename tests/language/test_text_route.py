@@ -25,7 +25,8 @@ def make_info(i):
     deltas = np.tile(np.array([[0.3 * (i - 1.5), 1.0 + i]], dtype=np.float32), (6, 1))
     boxes = np.zeros((3, 9), dtype=np.float32)
     boxes[:, :2] = [[3.0, 10.0 + i], [-2.0, 5.0], [1.0, 1.0]]
-    return dict(token=f"tok{i}", gt_ego_fut_trajs=deltas, gt_boxes=boxes,
+    cmd = np.eye(3, dtype=np.float32)[i % 3]  # 0 right, 1 left, 2 straight
+    return dict(token=f"tok{i}", gt_ego_fut_trajs=deltas, gt_boxes=boxes, gt_ego_fut_cmd=cmd,
                 gt_names=np.array(["car", "pedestrian", "ignore"]), valid_flag=np.array([True, i % 2 == 0, True]))
 
 
@@ -36,26 +37,37 @@ def text_data(tmp_path_factory):
         pickle.dump(dict(infos=[make_info(i) for i in range(4)]), f)
     with open(d / "labels.jsonl", "w") as f:
         for i, m in enumerate(METAS_RLS):
-            f.write(json.dumps(dict(sample_token=f"tok{i}", meta_action=m, reason=REASONS[i])) + "\n")
+            f.write(json.dumps(dict(sample_token=f"tok{i}", meta_action=m, reason=REASONS[i], current_speed=2.0 * i)) + "\n")
     return d
 
 
 def test_scene_text_from_info_and_packet():
-    text = lang.scene_text_from_info(make_info(1))
-    assert text.startswith("Planned path (x right, y forward, m, every 0.5s): (-0.2,2.0)")
-    assert "(-0.9,12.0)" in text  # offsets are accumulated into positions
-    assert "car 11m ahead, 3m right" in text
+    text = lang.scene_text_from_info(make_info(1), speed=4.16)
+    assert text == "Ego: speed 4.2 m/s, command turn left\nNearby objects: car 11m ahead, 3m right"
+    assert "Planned path" not in text  # the GT future is not part of the input any more
     assert "pedestrian" not in text and "ignore" not in text  # invalid box / non-detection class dropped
+    # ego_status in a regenerated pkl wins over the label speed; no speed at all -> unknown
+    assert lang.scene_text_from_info(dict(make_info(1), ego_status=np.arange(10.0)), speed=4.16).startswith("Ego: speed 6.0 m/s")
+    assert lang.scene_text_from_info(make_info(2)).startswith("Ego: speed unknown, command go straight")
+    # old format only on request (ablation)
+    old = lang.scene_text_from_info(make_info(1), speed=4.16, with_path=True)
+    assert old.startswith("Planned path (x right, y forward, m, every 0.5s): (-0.2,2.0)") and "(-0.9,12.0)" in old
 
-    pkt = make_builder()(**make_inputs(seed=1))
+    inp = make_inputs(seed=1)
+    pkt = make_builder()(**inp, ego_speed=torch.tensor([4.16, 0.0, 9.0]))
     one = {k: v[0] for k, v in pkt.items()}
     ptext = lang.scene_text_from_packet(one)
-    assert ptext.split(":")[0] == text.split(":")[0] and "\nNearby objects: " in ptext
+    assert ptext.startswith("Ego: speed 4.2 m/s, command turn right\nNearby objects: ")
+    assert "Planned path" not in ptext
+    # packets dumped before speed / command existed still give a sentence
+    old_pkt = {k: v for k, v in one.items() if k not in ("speed", "command")}
+    assert lang.scene_text_from_packet(old_pkt).startswith("Ego: speed unknown, command unknown")
 
 
 def test_text_head_learns_and_module_builds_text_from_packets(text_data):
     ds = lang.ReasonTextDataset(str(text_data / "labels.jsonl"), str(text_data / "infos.pkl"))
     assert ds.stats == dict(kept=4, missing_info=0, invalid_reason=0)
+    assert ds.texts["tok3"].startswith("Ego: speed 6.0 m/s, command turn right")  # label speed + pkl command
     targets = [lang.format_target(m, r) for m, r in zip(METAS_RLS, REASONS)]
     lm, tok = tiny.build_tiny_lm_and_tokenizer((REASONS + targets + list(ds.texts.values()) + ["Driving scene:"]) * 4)
     torch.manual_seed(0)
@@ -80,7 +92,7 @@ def test_text_head_learns_and_module_builds_text_from_packets(text_data):
     head.generate = lambda b, **kw: seen.extend(b["text"]) or ["garbage"] * len(b["text"])
     pkt = make_builder()(**make_inputs(seed=2))
     res = module.infer_batch([{k: v[i] for k, v in pkt.items()} for i in range(2)])  # A's split_packet dicts
-    assert all(t.startswith("Planned path") for t in seen)
+    assert all(t.startswith("Ego: speed unknown, command ") for t in seen)  # make_inputs gives no speed
     assert [m for m, _ in res] == [int(pkt["meta_action"][i]) for i in range(2)]  # unparsable -> rule fallback
 
 
@@ -96,3 +108,20 @@ def test_train_script_text_route(text_data, tmp_path):
     ck = tmp_path / "ck" / "last"
     assert json.loads((ck / "language_head.json").read_text())["input_mode"] == "text"
     assert (ck / "lora.pt").exists() and not (ck / "projector.pt").exists()
+
+    # eval: unknown metrics + rule meta-action of a driving model's packets vs the LM's own action (proposal 5)
+    rule = tmp_path / "rule_packets"
+    rule.mkdir()
+    for i, m in enumerate(METAS_RLS[:3]):  # tok3 has no packet -> counted as missing
+        torch.save({"meta_action": torch.tensor(m if i else (m + 1) % 12)}, rule / f"tok{i}.pt")
+    ev = [sys.executable, str(TOOLS / "eval_language.py"), "--tiny", "--predict-action", "--stage", "2", "--ckpt", str(ck),
+          "--labels", str(text_data / "labels.jsonl"), "--pkl", str(text_data / "infos.pkl"), "--batch-size", "2",
+          "--max-new-tokens", "4", "--out", str(tmp_path / "ev.jsonl")]
+    r = subprocess.run(ev + ["--rule-packets", str(rule)], **run)
+    assert r.returncode == 0, r.stderr
+    summ = json.loads((tmp_path / "ev.jsonl.summary.json").read_text())
+    assert summ["rule_n"] == 3 and summ["rule_missing_packet"] == 1
+    assert abs(summ["rule_meta_acc_12"] - 2 / 3) < 1e-6  # tok0 wrong on purpose
+    assert summ["unknown_label_n"] == 0 and summ["unknown_recall"] is None
+    r = subprocess.run([a for a in ev if a != "--predict-action"] + ["--rule-packets", str(rule)], **run)
+    assert r.returncode != 0 and "--rule-packets" in r.stderr
