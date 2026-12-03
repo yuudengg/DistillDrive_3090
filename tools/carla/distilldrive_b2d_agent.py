@@ -47,6 +47,7 @@ JPEG_QUALITY = int(os.environ.get("DD_JPEG_QUALITY", 20))  # 0 = off. 20 = Zoo V
 SAVE_PATH = os.environ.get("SAVE_PATH")
 GNSS_FILTER = os.environ.get("DD_GNSS_FILTER", "0") == "1"  # Kalman: speed+compass predict, GNSS correct (17)
 PROFILE = os.environ.get("DD_PROFILE", "0") == "1"          # per-stage inference timing with cuda sync (18)
+FAST_PREP = os.environ.get("DD_FAST_PREP", "1") == "1"    # 6 cameras in threads, bit-identical to the pipeline
 LOG_GT_POSE = os.environ.get("DD_LOG_GT_POSE", "0") == "1"  # log the true ego xy (log only, never used to drive)
 
 CAMS = ["CAM_FRONT", "CAM_FRONT_RIGHT", "CAM_FRONT_LEFT", "CAM_BACK", "CAM_BACK_LEFT", "CAM_BACK_RIGHT"]
@@ -210,6 +211,17 @@ class DistillDriveAgent(autonomous_agent.AutonomousAgent):
             steps.append(dict(type="Collect", keys=["img", "timestamp", "projection_mat", "image_wh", "gt_ego_fut_cmd"],
                               meta_keys=["T_global", "T_global_inv", "timestamp"]))
             self.pipeline = Compose(steps)
+            # DD_FAST_PREP: JPEG + ResizeCropFlipImage + NormalizeMultiviewImage per camera in a thread pool
+            # (cv2 / PIL resize / cv2 normalize release the GIL), then the remaining steps. Same functions on the
+            # same uint8 input, so the result is bit-identical (PORTING_PLAN 18.2). cv2 / torch resize are not
+            # used: they differ from PIL bicubic by up to 49 / 1 grey levels.
+            from concurrent.futures import ThreadPoolExecutor
+            from projects.mmdet3d_plugin.datasets.pipelines.augment import ResizeCropFlipImage
+            norm = next(p for p in steps if p["type"] == "NormalizeMultiviewImage")
+            self._norm = (np.array(norm["mean"], np.float32), np.array(norm["std"], np.float32), norm["to_rgb"])
+            self._rcf = ResizeCropFlipImage()
+            self.pipeline_tail = Compose([p for p in steps if p["type"] not in ("ResizeCropFlipImage", "NormalizeMultiviewImage")])
+            self._pool = ThreadPoolExecutor(len(CAMS))
         finally:
             os.chdir(cwd)
 
@@ -303,6 +315,15 @@ class DistillDriveAgent(autonomous_agent.AutonomousAgent):
             self._prof[name] = (t - self._prof_t) * 1000.0
             self._prof_t = t
 
+    def _prep_cam(self, bgra):
+        """One camera of DD_FAST_PREP: JPEG round trip -> ResizeCropFlipImage._img_transform -> imnormalize.
+        The pipeline path casts the JPEG output to float32 and ResizeCropFlipImage casts it back with np.uint8,
+        which is exact for uint8 values, so starting from uint8 here gives the same pixels."""
+        import mmcv
+        img = jpeg_roundtrip(np.ascontiguousarray(bgra[:, :, :3]), JPEG_QUALITY)
+        img, mat = self._rcf._img_transform(img, AUG_CONFIG)
+        return mmcv.imnormalize(img, *self._norm), mat
+
     def _infer(self, input_data, cmd, T_global):
         if PROFILE:
             self._prof, self._prof_t = {}, time.perf_counter()
@@ -310,15 +331,24 @@ class DistillDriveAgent(autonomous_agent.AutonomousAgent):
         # NormalizeMultiviewImage(to_rgb=True) flips to RGB itself. (VAD converts to RGB because its pipeline differs.)
         # JPEG round trip like Zoo VAD (quality 20) so closed-loop images look like the jpg training images.
         # Recheck the real compression of the B2D training images once the data is downloaded (PORTING_PLAN 8.7).
-        imgs = [jpeg_roundtrip(np.ascontiguousarray(input_data[c][1][:, :, :3]), JPEG_QUALITY).astype(np.float32)
-                for c in CAMS]
-        self._tick("jpeg")
         onehot = np.zeros(3, dtype=np.float32)
         onehot[cmd] = 1
-        results = dict(img=imgs, lidar2img=[np.array(LIDAR2IMG[c]) for c in CAMS], lidar2global=T_global,
+        results = dict(lidar2img=[np.array(LIDAR2IMG[c]) for c in CAMS], lidar2global=T_global,
                        timestamp=self.step / 20.0, aug_config=dict(AUG_CONFIG), gt_ego_fut_cmd=onehot)
-        data = self.pipeline(results)
-        self._tick("pipeline")
+        if FAST_PREP:
+            out = list(self._pool.map(lambda c: self._prep_cam(input_data[c][1]), CAMS))
+            results["img"] = [o[0] for o in out]
+            results["lidar2img"] = [o[1] @ l2i for o, l2i in zip(out, results["lidar2img"])]
+            results["img_shape"] = [o[0].shape[:2] for o in out]
+            self._tick("jpeg_pipeline_par")
+            data = self.pipeline_tail(results)
+            self._tick("pipeline_tail")
+        else:
+            results["img"] = [jpeg_roundtrip(np.ascontiguousarray(input_data[c][1][:, :, :3]), JPEG_QUALITY)
+                              .astype(np.float32) for c in CAMS]
+            self._tick("jpeg")
+            data = self.pipeline(results)
+            self._tick("pipeline")
         from mmcv.parallel import collate, scatter
         data = scatter(collate([data], samples_per_gpu=1), [torch.cuda.current_device()])[0]
         self._tick("collate_scatter")
