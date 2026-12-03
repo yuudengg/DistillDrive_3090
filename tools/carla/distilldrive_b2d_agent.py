@@ -14,8 +14,10 @@ PID). What differs from VAD (decisions in PORTING_PLAN.md section 9, provisional
 Run (later, not tested): leaderboard with  --agent tools/carla/distilldrive_b2d_agent.py
                                            --agent-config "<config.py>+<checkpoint.pth>"
 Open problems before the first run (see PORTING_PLAN.md):
-  * one Python env must import both `carla` (carla015 env is py3.7) and the DistillDrive model (.venv py3.8,
-    torch 1.13, real mmcv). Bench2DriveZoo ships its own package named `mmcv`, so it must NOT be on sys.path.
+  * env: carla 0.9.15 has a py3.8 wheel on PyPI; it imports together with the DistillDrive model in
+    /workspace/yujung/envs/dd_carla38 (checked 2026-12-03, CPU only). The leaderboard / scenario_runner
+    requirements (py-trees 0.8.3, networkx 2.2, ...) are NOT installed there yet.
+    Bench2DriveZoo ships its own package named `mmcv`, so it must NOT be on sys.path.
   * nuScenes weights see nuScenes camera layout / lidar origin; numbers mean little until trained on B2D data.
 """
 import importlib.util
@@ -40,6 +42,7 @@ ZOO = Path(os.environ.get("B2D_ZOO", "/workspace/yujung/Bench2DriveZoo"))
 INFER_EVERY = int(os.environ.get("DD_INFER_EVERY", 10))  # ticks between model calls (20 Hz sim -> 0.5 s)
 PLAN2 = os.environ.get("DD_PLAN2", "0") == "1"           # plan 2 (risk re-selection) on/off
 HOLD_MODE = os.environ.get("DD_HOLD_MODE", "raw")        # raw: reuse last traj as is | ego_compensated
+JPEG_QUALITY = int(os.environ.get("DD_JPEG_QUALITY", 20))  # 0 = off. 20 = Zoo VAD (vad_b2d_agent.py:277-282)
 SAVE_PATH = os.environ.get("SAVE_PATH")
 
 CAMS = ["CAM_FRONT", "CAM_FRONT_RIGHT", "CAM_FRONT_LEFT", "CAM_BACK", "CAM_BACK_LEFT", "CAM_BACK_RIGHT"]
@@ -113,6 +116,17 @@ def to_positions(traj, is_delta):
     return np.cumsum(traj, axis=0) if is_delta else traj
 
 
+def jpeg_roundtrip(img_bgr, quality):
+    """Encode + decode as JPEG (quality 0 = unchanged). BGR in, BGR out.
+    Zoo VAD converts to RGB first and then calls cv2.imencode (vad_b2d_agent.py:279-282), i.e. it encodes an RGB
+    array as if it were BGR; here the array stays BGR, which is how a jpg file on disk is encoded/decoded."""
+    if quality <= 0:
+        return img_bgr
+    import cv2
+    ok, buf = cv2.imencode(".jpg", img_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
+    return cv2.imdecode(buf, cv2.IMREAD_COLOR) if ok else img_bgr
+
+
 def select_plan2(result, cmd):
     """Plan 2 (risk re-selection) hook. NOT implemented: returns None so the caller keeps final_planning.
 
@@ -142,13 +156,13 @@ class DistillDriveAgent(autonomous_agent.AutonomousAgent):
         sys.path.insert(0, str(REPO))
         from mmcv import Config
         from mmcv.runner import load_checkpoint
-        from mmdet3d.models import build_model
+        from mmdet.models import build_detector  # as tools/test.py:22 (mmdet3d is not installed)
         from mmdet.datasets.pipelines import Compose
 
         cfg = Config.fromfile(self.config_path)
         if cfg.get("plugin"):
             importlib.import_module("projects.mmdet3d_plugin")
-        self.model = build_model(cfg.model, train_cfg=cfg.get("train_cfg"), test_cfg=cfg.get("test_cfg"))
+        self.model = build_detector(cfg.model, train_cfg=cfg.get("train_cfg"), test_cfg=cfg.get("test_cfg"))
         load_checkpoint(self.model, self.ckpt_path, map_location="cpu", strict=True)
         self.model.cuda().eval()
         # test pipeline without file loading and without GT-only steps (no GT exists in closed loop)
@@ -219,9 +233,10 @@ class DistillDriveAgent(autonomous_agent.AutonomousAgent):
     def _infer(self, input_data, cmd, T_global):
         # CARLA gives BGRA. Keep BGR: training read images with mmcv.imread (BGR, loading.py:61) and
         # NormalizeMultiviewImage(to_rgb=True) flips to RGB itself. (VAD converts to RGB because its pipeline differs.)
-        # TODO: VAD also JPEG-compresses each frame (quality 20, vad_b2d_agent.py:277-282) to match the jpg training
-        #   images; decide the same for DistillDrive once the B2D training images are known.
-        imgs = [np.ascontiguousarray(input_data[c][1][:, :, :3]).astype(np.float32) for c in CAMS]
+        # JPEG round trip like Zoo VAD (quality 20) so closed-loop images look like the jpg training images.
+        # Recheck the real compression of the B2D training images once the data is downloaded (PORTING_PLAN 8.7).
+        imgs = [jpeg_roundtrip(np.ascontiguousarray(input_data[c][1][:, :, :3]), JPEG_QUALITY).astype(np.float32)
+                for c in CAMS]
         onehot = np.zeros(3, dtype=np.float32)
         onehot[cmd] = 1
         results = dict(img=imgs, lidar2img=[np.array(LIDAR2IMG[c]) for c in CAMS], lidar2global=T_global,
