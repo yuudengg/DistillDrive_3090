@@ -1,4 +1,4 @@
-"""DistillDrive agent for Bench2Drive (CARLA leaderboard). SKELETON, never run yet.
+"""DistillDrive agent for Bench2Drive (CARLA leaderboard). First run 2026-12-03 (PORTING_PLAN.md 16).
 
 Based on Bench2DriveZoo/team_code/vad_b2d_agent.py (sensors, calibration, GPS/compass -> pose, route planner,
 PID). What differs from VAD (decisions in PORTING_PLAN.md section 9, provisional):
@@ -45,6 +45,8 @@ PLAN2 = os.environ.get("DD_PLAN2", "0") == "1"           # plan 2 (risk re-selec
 HOLD_MODE = os.environ.get("DD_HOLD_MODE", "raw")        # raw: reuse last traj as is | ego_compensated
 JPEG_QUALITY = int(os.environ.get("DD_JPEG_QUALITY", 20))  # 0 = off. 20 = Zoo VAD (vad_b2d_agent.py:277-282)
 SAVE_PATH = os.environ.get("SAVE_PATH")
+GNSS_FILTER = os.environ.get("DD_GNSS_FILTER", "0") == "1"  # Kalman: speed+compass predict, GNSS correct (17)
+LOG_GT_POSE = os.environ.get("DD_LOG_GT_POSE", "0") == "1"  # log the true ego xy (log only, never used to drive)
 
 CAMS = ["CAM_FRONT", "CAM_FRONT_RIGHT", "CAM_FRONT_LEFT", "CAM_BACK", "CAM_BACK_LEFT", "CAM_BACK_RIGHT"]
 # ^ order of the nuScenes info pkl (DistillDrive training). VAD uses another order; projection_mat follows CAMS.
@@ -151,6 +153,11 @@ class DistillDriveAgent(autonomous_agent.AutonomousAgent):
         self.last_T_global = None    # lidar2global at that tick (for HOLD_MODE=ego_compensated)
         self.last_cmd = 2
         self.log = []
+        self.kf = None
+        if GNSS_FILTER:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            from gnss_filter import GnssKalman
+            self.kf = GnssKalman()
         self._build_model()
 
     def _build_model(self):
@@ -268,6 +275,9 @@ class DistillDriveAgent(autonomous_agent.AutonomousAgent):
         compass = input_data["IMU"][1][-1]
         compass = 0.0 if math.isnan(compass) else compass
         pos = self.gps_to_location(gps)
+        self._raw_pos = pos
+        if self.kf is not None:
+            pos = self.kf.step(pos, speed, compass)
         ego_theta = -compass + np.pi / 2
         ego2world = np.eye(4)
         ego2world[:3, :3] = Quaternion(axis=[0, 0, 1], radians=ego_theta).rotation_matrix
@@ -350,6 +360,12 @@ class DistillDriveAgent(autonomous_agent.AutonomousAgent):
                              raw_cmd=raw_cmd, speed=speed, pos=[float(pos[0]), float(pos[1])], compass=float(compass),
                              lidar_xy=T_global[:2, 3].tolist(), target=np.asarray(target).tolist(),
                              traj=traj.tolist(), steer=control.steer, throttle=control.throttle, brake=control.brake))
+        if self.kf is not None:
+            self.log[-1]["raw_pos"] = [float(self._raw_pos[0]), float(self._raw_pos[1])]
+        if LOG_GT_POSE:
+            from srunner.scenariomanager.carla_data_provider import CarlaDataProvider
+            loc = CarlaDataProvider.get_hero_actor().get_location()
+            self.log[-1]["gt_xy"] = [loc.x, loc.y]  # CARLA world (left-handed), same frame as pos
         return control
 
     def destroy(self):
