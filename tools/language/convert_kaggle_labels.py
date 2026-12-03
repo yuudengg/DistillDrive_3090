@@ -110,7 +110,8 @@ def check_row(x, reason, meta, lang, keep_unknown=False):
 def convert(labels, lang, label_model, keep_unknown=False):
     """{token: kaggle row} -> (rows, rejected, warns)   warns = {token: [flags]}
 
-    rows also carry the LM's input fields from the label file: current_speed (m/s, = ego_status[6]) and command.
+    rows also carry the LM's input fields from the label file: current_speed (m/s, = ego_status[6]), command and
+    map_context.
     """
     rows, rejected, warns = [], [], {}
     for tok, x in labels.items():
@@ -126,6 +127,8 @@ def convert(labels, lang, label_model, keep_unknown=False):
             row["current_speed"] = float(x["current_speed"])
         if isinstance(x.get("command"), str):
             row["command"] = x["command"]
+        if "map_context" in x:  # HD map distances along the route; the reasons cite them -> LM input "Map ahead"
+            row["map_context"] = x["map_context"] or {}
         rej, warn = check_row(x, reason, meta, lang, keep_unknown)
         if warn:
             warns[tok] = warn

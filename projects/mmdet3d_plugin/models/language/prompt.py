@@ -157,9 +157,35 @@ def command_index(cmd) -> Optional[int]:
     return i if 0 <= i < len(COMMAND_NAMES) else None
 
 
+_STOP_LINE_TYPES = {"TRAFFIC_LIGHT": "traffic light", "PED_CROSSING": "pedestrian crossing",
+                    "STOP_SIGN": "stop sign", "TURN_STOP": "turn stop"}
+
+
+def describe_map(map_context) -> str:
+    """label 'map_context' (HD map along the ego route) -> 'intersection 4m; stop line 6m (pedestrian crossing); ...'
+
+    The reasons name these elements with distances ("an intersection 4m ahead"), rounded the same way (round()).
+    None = no map available -> 'unknown'; {} = nothing on the route in range -> 'none'.
+    """
+    if map_context is None:
+        return "unknown"
+    mc, parts = map_context, []
+    if mc.get("intersection_dist") is not None:
+        parts.append(f"intersection {round(float(mc['intersection_dist']))}m")
+    if mc.get("stop_line_dist") is not None:
+        kind = _STOP_LINE_TYPES.get(mc.get("stop_line_type"))
+        parts.append(f"stop line {round(float(mc['stop_line_dist']))}m" + (f" ({kind})" if kind else ""))
+    if mc.get("traffic_light_dist") is not None:
+        facing = mc.get("traffic_light_facing_me")
+        parts.append(f"traffic light {round(float(mc['traffic_light_dist']))}m"
+                     + ("" if facing is None else " (facing ego)" if facing else " (not facing ego)"))
+    return "; ".join(parts) or "none"
+
+
 def describe_scene(xy: Sequence = (), labels: Sequence = (), conf: Optional[Sequence] = None, topn: int = 8,
-                   speed: Optional[float] = None, command=None, traj: Optional[Sequence] = None) -> str:
-    """'Ego: speed 4.2 m/s, command turn left\nNearby objects: car 12m ahead, 3m left; ...'
+                   speed: Optional[float] = None, command=None, traj: Optional[Sequence] = None,
+                   map_context=None, with_map: bool = True) -> str:
+    """'Ego: speed 4.2 m/s, command turn left\nMap ahead: intersection 4m\nNearby objects: car 12m ahead, 3m left; ...'
 
     One formatter for both sources so training text (GT pkl + label) and inference text (driving-model packet) match.
     The future trajectory is NOT part of the input any more (2026-12-03): the GT future made the action a copy of the
@@ -167,6 +193,7 @@ def describe_scene(xy: Sequence = (), labels: Sequence = (), conf: Optional[Sequ
     speed: m/s (ego_status[6]); None / NaN -> 'unknown'.  command: see command_index.
     labels: class ids or class names. conf None = all detections kept (GT boxes).
     traj: [T, 2] positions, only for the old input format (ablation); leave None.
+    map_context: label 'map_context' dict (see describe_map). with_map=False drops the line (input without map).
     """
     lines = []
     if traj is not None:
@@ -176,6 +203,8 @@ def describe_scene(xy: Sequence = (), labels: Sequence = (), conf: Optional[Sequ
     speed_txt = "unknown" if speed is None or speed != speed else f"{max(speed, 0.0):.1f} m/s"
     ci = command_index(command)
     lines.append(f"Ego: speed {speed_txt}, command {COMMAND_NAMES[ci] if ci is not None else 'unknown'}")
+    if with_map:
+        lines.append(f"Map ahead: {describe_map(map_context)}")
     labels = _to_list(labels)
     conf = [1.0] * len(labels) if conf is None else conf
     objects = describe_objects(xy, labels, conf, topn=topn) if labels else None
@@ -184,12 +213,13 @@ def describe_scene(xy: Sequence = (), labels: Sequence = (), conf: Optional[Sequ
 
 
 def scene_text_from_info(info: dict, speed: Optional[float] = None, command=None, topn: int = 8,
-                         with_path: bool = False) -> str:
+                         with_path: bool = False, map_context=None, with_map: bool = True) -> str:
     """Training text from a nuScenes info dict (GT boxes), no driving model needed.
 
     speed: m/s. Taken from info['ego_status'][6] when the pkl has it, else the caller passes it
            (label 'current_speed' = the same ego_status[6], in m/s).
     command: info['gt_ego_fut_cmd'] when present (the same command the driving model gets), else the given one.
+    map_context: the label row's 'map_context' (the pkl has no map distances).
     """
     if info.get("ego_status") is not None:
         speed = float(_to_list(info["ego_status"])[6])
@@ -205,29 +235,34 @@ def scene_text_from_info(info: dict, speed: Optional[float] = None, command=None
     boxes, names = _to_list(info["gt_boxes"]), _to_list(info["gt_names"])
     keep = [i for i, v in enumerate(valid) if v and names[i] in CLASS_NAMES]
     return describe_scene([boxes[i][:2] for i in keep], [names[i] for i in keep], topn=topn,
-                          speed=speed, command=command, traj=traj)
+                          speed=speed, command=command, traj=traj, map_context=map_context, with_map=with_map)
 
 
-def scene_text_from_packet(pkt: dict, topn: int = 8, with_path: bool = False) -> str:
-    """Inference text from one packet (split_packet output): speed / command / detected agents.
+def scene_text_from_packet(pkt: dict, topn: int = 8, with_path: bool = False, with_map: bool = True) -> str:
+    """Inference text from one packet (split_packet output): speed / command / map / detected agents.
 
     Packets dumped before 2026-12-03 have no 'speed' / 'command' -> 'unknown' (re-dump them).
+    'map_context' is not filled by the driving model yet (its map head has no intersection / stop line / traffic
+    light): until an HD map lookup puts it in the packet, the line reads 'Map ahead: unknown'.
     """
     return describe_scene(pkt["agent_xy"], pkt["agent_labels"], pkt["agent_conf"], topn=topn,
                           speed=pkt.get("speed"), command=pkt.get("command"),
-                          traj=pkt["traj"] if with_path else None)
+                          traj=pkt["traj"] if with_path else None, map_context=pkt.get("map_context"), with_map=with_map)
 
 
-def scene_text_from_edump(rec: dict, topn: int = 8, plan: str = "B", with_path: bool = False) -> str:
+def scene_text_from_edump(rec: dict, topn: int = 8, plan: str = "B", with_path: bool = False, map_context=None,
+                          with_map: bool = True) -> str:
     """Text from one frame of the model-E dump (tools/feasibility/lang_dump.py on exp/lang-dump), same format as
     the training text: E's current speed (ego.speed = ego_status[6]), the command and E's detections.
 
     plan ("B" = after the risk reselection, "A" = before) only matters with with_path=True (old input format).
+    map_context: the dump has no map distances; the caller passes the label row's (same sample, same ego pose, so
+    it equals an HD map lookup at E's localized pose).
     """
     det = rec["det"]
     return describe_scene([b[:2] for b in _to_list(det["boxes"])], _to_list(det["labels"]), _to_list(det["cls_scores"]),
                           topn=topn, speed=rec["ego"]["speed"], command=rec["cmd"],
-                          traj=rec[plan]["traj"] if with_path else None)
+                          traj=rec[plan]["traj"] if with_path else None, map_context=map_context, with_map=with_map)
 
 
 # ----------------------------------------------------------------------------------

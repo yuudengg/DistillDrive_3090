@@ -84,7 +84,7 @@ class ReasonTextDataset(Dataset):
     """
 
     def __init__(self, label_file: str, info_pkl: str, validate: bool = True, max_samples: int = None, object_topn: int = 8,
-                 with_path: bool = False):
+                 with_path: bool = False, with_map: bool = True):
         import pickle
 
         by_token = {}
@@ -93,7 +93,7 @@ class ReasonTextDataset(Dataset):
                 data = pickle.load(f)
             infos = data["infos"] if isinstance(data, dict) else data
             by_token.update({info["token"]: info for info in infos})
-        rows, texts, n_missing, n_bad, n_no_speed = [], {}, 0, 0, 0
+        rows, texts, n_missing, n_bad, n_no_speed, n_no_map = [], {}, 0, 0, 0, 0
         with open(label_file, "r", encoding="utf-8") as f:
             for line in f:
                 row = json.loads(line)
@@ -107,8 +107,11 @@ class ReasonTextDataset(Dataset):
                 speed = row.get("current_speed")
                 if info.get("ego_status") is None and speed is None:
                     n_no_speed += 1
+                if with_map and "map_context" not in row:
+                    n_no_map += 1
                 texts[row["sample_token"]] = scene_text_from_info(
-                    info, speed=speed, command=row.get("command"), topn=object_topn, with_path=with_path)
+                    info, speed=speed, command=row.get("command"), topn=object_topn, with_path=with_path,
+                    map_context=row.get("map_context"), with_map=with_map)
                 rows.append(row)
         if max_samples:
             rows = rows[:max_samples]
@@ -116,6 +119,8 @@ class ReasonTextDataset(Dataset):
         self.stats = dict(kept=len(rows), missing_info=n_missing, invalid_reason=n_bad)
         if n_no_speed:  # labels made before current_speed was carried over: rerun prepare_reason_labels.py
             self.stats["no_speed"] = n_no_speed
+        if n_no_map:  # labels made before map_context was carried over: rerun prepare_reason_labels.py
+            self.stats["no_map_context"] = n_no_map
 
     def __len__(self):
         return len(self.rows)
@@ -162,7 +167,8 @@ class EdumpTextDataset(Dataset):
     """
 
     def __init__(self, label_file: str, dump_dir: str, plan: str = "B", split: str = None, validate: bool = True,
-                 max_samples: int = None, object_topn: int = 8, with_path: bool = False, meta_head=None):
+                 max_samples: int = None, object_topn: int = 8, with_path: bool = False, meta_head=None,
+                 with_map: bool = True):
         frames = load_edump(dump_dir, split)
         if not frames:
             raise FileNotFoundError(f"no E dump frames (*.pkl) under {dump_dir}")
@@ -177,7 +183,8 @@ class EdumpTextDataset(Dataset):
                 if validate and not validate_reason(row["reason"]):
                     n_bad += 1
                     continue
-                texts[row["sample_token"]] = scene_text_from_edump(rec, topn=object_topn, plan=plan, with_path=with_path)
+                texts[row["sample_token"]] = scene_text_from_edump(rec, topn=object_topn, plan=plan, with_path=with_path,
+                                                                   map_context=row.get("map_context"), with_map=with_map)
                 if meta_head is not None:
                     import numpy as np
 

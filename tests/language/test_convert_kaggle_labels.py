@@ -47,7 +47,7 @@ def test_keep_unknown_and_input_fields():
     labels = {
         "unk": row("straight", "stop", "The reason is unknown from the visible scene.", current_speed=0.0),
         "ok": row("turn left", "decelerate", "The ego vehicle slows down for the turn.", "The navigation directs a left turn.",
-                  command="turn left", current_speed=4.16),
+                  command="turn left", current_speed=4.16, map_context={"intersection_dist": 3.9}),
     }
     rows, rejected, warns = convert(labels, lang, label_model="kaggle:test", keep_unknown=True)
     by = {r["sample_token"]: r for r in rows}
@@ -55,6 +55,7 @@ def test_keep_unknown_and_input_fields():
     assert warns["unk"] == ["unknown_reason"]  # kept, reported only (no reason_off_action for unknown)
     assert by["ok"]["current_speed"] == 4.16 and by["ok"]["command"] == "turn left"
     assert by["unk"]["current_speed"] == 0.0
+    assert by["ok"]["map_context"] == {"intersection_dist": 3.9}  # LM input "Map ahead"
     rows, rejected, _ = convert(labels, lang, label_model="kaggle:test")  # default: still rejected
     assert [r["sample_token"] for r in rejected] == ["unk"]
 

@@ -65,6 +65,8 @@ def main():
     ap.add_argument("--labels", required=True)
     ap.add_argument("--packets", default=None, help="packet dir (embedding route)")
     ap.add_argument("--pkl", nargs="+", default=None, help="nuScenes info pkl(s) (text route; meta acc is then trivially 1.0)")
+    ap.add_argument("--no-map", action="store_true",
+                    help="text route without the 'Map ahead' line (input before 2026-12-03 evening, ablation)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--meta-source", choices=["gt", "pred"], default="pred")
     ap.add_argument("--with-objects", action="store_true")
@@ -105,14 +107,16 @@ def main():
 
     ds_mod = import_module(lang.__name__ + ".dataset")
     if args.pkl:
-        ds = lang.ReasonTextDataset(args.labels, args.pkl, validate=False, max_samples=args.max_samples)
+        ds = lang.ReasonTextDataset(args.labels, args.pkl, validate=False, max_samples=args.max_samples,
+                                    with_map=not args.no_map)
     elif args.edump:
         from _compat import load_meta_action_module
 
         rule_head = load_meta_action_module().MetaActionHead(
             acc_ratio=args.meta_acc_ratio, dec_ratio=args.meta_dec_ratio, num_speed_steps=args.meta_speed_steps)
         ds = lang.EdumpTextDataset(args.labels, args.edump, plan=args.edump_plan, split=args.edump_split,
-                                   validate=False, max_samples=args.max_samples, meta_head=rule_head)
+                                   validate=False, max_samples=args.max_samples, meta_head=rule_head,
+                                   with_map=not args.no_map)
     else:
         ds = lang.ReasonPacketDataset(
             args.labels, args.packets, meta_source=args.meta_source, with_objects=args.with_objects, lang=args.lang,

@@ -72,6 +72,8 @@ def main():
     ap.add_argument("--labels", required=True)
     ap.add_argument("--packets", default=None, help="packet dir (embedding route)")
     ap.add_argument("--pkl", nargs="+", default=None, help="nuScenes info pkl(s) (text route, instead of --packets)")
+    ap.add_argument("--no-map", action="store_true",
+                    help="text route without the 'Map ahead' line (input before 2026-12-03 evening, ablation)")
     ap.add_argument("--val-labels", default=None)
     ap.add_argument("--val-packets", default=None)
     ap.add_argument("--val-pkl", nargs="+", default=None)
@@ -115,7 +117,7 @@ def main():
 
     def make_ds(labels, packets, pkl):
         if pkl:
-            return lang.ReasonTextDataset(labels, pkl, max_samples=args.max_samples)
+            return lang.ReasonTextDataset(labels, pkl, max_samples=args.max_samples, with_map=not args.no_map)
         return lang.ReasonPacketDataset(labels, packets, meta_source=args.meta_source, with_objects=args.with_objects,
                                         lang=args.lang, max_samples=args.max_samples)
 

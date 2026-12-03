@@ -19,6 +19,8 @@ from test_language_pipeline import REASONS, ROOT, lang, load_meta_action_module,
 pytest.importorskip("peft")
 TOOLS = ROOT / "tools" / "language"
 METAS_RLS = [6, 5, 9, 11]
+MAPS = [{"intersection_dist": 3.9, "stop_line_dist": 5.5, "stop_line_type": "PED_CROSSING"}, {},
+        {"traffic_light_dist": 8.1, "traffic_light_facing_me": True}, {"stop_line_dist": 2.5, "stop_line_type": "STOP_SIGN"}]
 
 
 def make_info(i):
@@ -37,13 +39,20 @@ def text_data(tmp_path_factory):
         pickle.dump(dict(infos=[make_info(i) for i in range(4)]), f)
     with open(d / "labels.jsonl", "w") as f:
         for i, m in enumerate(METAS_RLS):
-            f.write(json.dumps(dict(sample_token=f"tok{i}", meta_action=m, reason=REASONS[i], current_speed=2.0 * i)) + "\n")
+            f.write(json.dumps(dict(sample_token=f"tok{i}", meta_action=m, reason=REASONS[i], current_speed=2.0 * i,
+                               map_context=MAPS[i])) + "\n")
     return d
 
 
 def test_scene_text_from_info_and_packet():
     text = lang.scene_text_from_info(make_info(1), speed=4.16)
-    assert text == "Ego: speed 4.2 m/s, command turn left\nNearby objects: car 11m ahead, 3m right"
+    assert text == "Ego: speed 4.2 m/s, command turn left\nMap ahead: unknown\nNearby objects: car 11m ahead, 3m right"
+    # map line from the label's map_context, distances rounded like the reasons ("intersection 4m ahead")
+    mtext = lang.scene_text_from_info(make_info(1), speed=4.16, map_context=MAPS[0])
+    assert "\nMap ahead: intersection 4m; stop line 6m (pedestrian crossing)\n" in mtext
+    assert lang.describe_map({}) == "none" and lang.describe_map(MAPS[2]) == "traffic light 8m (facing ego)"
+    assert lang.describe_map(MAPS[3]) == "stop line 2m (stop sign)"
+    assert "Map ahead" not in lang.scene_text_from_info(make_info(1), speed=4.16, with_map=False)  # ablation
     assert "Planned path" not in text  # the GT future is not part of the input any more
     assert "pedestrian" not in text and "ignore" not in text  # invalid box / non-detection class dropped
     # ego_status in a regenerated pkl wins over the label speed; no speed at all -> unknown
@@ -57,7 +66,7 @@ def test_scene_text_from_info_and_packet():
     pkt = make_builder()(**inp, ego_speed=torch.tensor([4.16, 0.0, 9.0]))
     one = {k: v[0] for k, v in pkt.items()}
     ptext = lang.scene_text_from_packet(one)
-    assert ptext.startswith("Ego: speed 4.2 m/s, command turn right\nNearby objects: ")
+    assert ptext.startswith("Ego: speed 4.2 m/s, command turn right\nMap ahead: unknown\nNearby objects: ")
     assert "Planned path" not in ptext
     # packets dumped before speed / command existed still give a sentence
     old_pkt = {k: v for k, v in one.items() if k not in ("speed", "command")}
@@ -68,6 +77,7 @@ def test_text_head_learns_and_module_builds_text_from_packets(text_data):
     ds = lang.ReasonTextDataset(str(text_data / "labels.jsonl"), str(text_data / "infos.pkl"))
     assert ds.stats == dict(kept=4, missing_info=0, invalid_reason=0)
     assert ds.texts["tok3"].startswith("Ego: speed 6.0 m/s, command turn right")  # label speed + pkl command
+    assert "Map ahead: stop line 2m (stop sign)" in ds.texts["tok3"] and "Map ahead: none" in ds.texts["tok1"]
     targets = [lang.format_target(m, r) for m, r in zip(METAS_RLS, REASONS)]
     lm, tok = tiny.build_tiny_lm_and_tokenizer((REASONS + targets + list(ds.texts.values()) + ["Driving scene:"]) * 4)
     torch.manual_seed(0)
@@ -142,7 +152,7 @@ def test_train_script_text_route(text_data, tmp_path):
     ds = lang.EdumpTextDataset(str(text_data / "labels.jsonl"), str(dump), split="val",
                                meta_head=load_meta_action_module().MetaActionHead())
     assert ds.stats["kept"] == 3 and ds.stats["missing_frame"] == 1
-    assert ds[1]["text"].startswith("Ego: speed 2.0 m/s, command turn left")
+    assert ds[1]["text"].startswith("Ego: speed 2.0 m/s, command turn left\nMap ahead: none")  # label map_context
     assert "Planned path" not in ds[1]["text"] and "pedestrian" in ds[1]["text"]
     assert set(ds.rule) == {"tok0", "tok1", "tok2"} and all(m // 4 == 2 for m in ds.rule.values())  # straight plans
     evd = [a for a in ev if a not in ("--pkl", str(text_data / "infos.pkl"))]
