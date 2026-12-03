@@ -9,8 +9,8 @@ export PYTHONPATH=/workspace/yujung/DistillDrive_carla_wt:$CARLA_ROOT/PythonAPI:
 export SCENARIO_RUNNER_ROOT=scenario_runner LEADERBOARD_ROOT=leaderboard CHALLENGE_TRACK_CODENAME=SENSORS
 export IS_BENCH2DRIVE=True SAVE_PATH=/workspace/yujung/DistillDrive_carla_wt/work_dirs/carla/${RUN_NAME:-first_run}
 export DD_INFER_EVERY=10 DD_PLAN2=0 DD_JPEG_QUALITY=20 DD_HOLD_MODE=raw
-export DD_GNSS_FILTER=${DD_GNSS_FILTER:-0} DD_PROFILE=${DD_PROFILE:-0} DD_LOG_GT_POSE=${DD_LOG_GT_POSE:-0}
-echo "RUN $SAVE_PATH GNSS_FILTER=$DD_GNSS_FILTER PROFILE=$DD_PROFILE LOG_GT_POSE=$DD_LOG_GT_POSE"
+export DD_GNSS_FILTER=${DD_GNSS_FILTER:-0} DD_PROFILE=${DD_PROFILE:-0} DD_LOG_GT_POSE=${DD_LOG_GT_POSE:-0} DD_FAST_PREP=${DD_FAST_PREP:-1}
+echo "RUN $SAVE_PATH GNSS_FILTER=$DD_GNSS_FILTER PROFILE=$DD_PROFILE LOG_GT_POSE=$DD_LOG_GT_POSE FAST_PREP=$DD_FAST_PREP"
 mkdir -p $SAVE_PATH
 # GPU per-process memory sampler (1 s)
 ( while true; do echo "$(date +%s.%N),$(nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader,nounits | tr '\n' ';')" >> /workspace/yujung/DistillDrive_carla_wt/work_dirs/carla/${RUN_NAME:-first_run}/gpu_apps.csv; sleep 1; done ) &
