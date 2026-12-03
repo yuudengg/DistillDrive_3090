@@ -73,8 +73,8 @@ DistillDrive 자체의 기존 3단계(teacher → 인식(stage1) → 증류(stag
 3. ~~map_annos 생성 방법~~ → `gengrate_map()` 재사용(1절, 10.3). DistillDrive `map_annos` 형식으로 옮기는 변환기는 아직 없음.
 4. 실제 데이터 없이는 프레임 수/학습 시간을 정확히 계산할 수 없음.
 5. nuScenes 백본 가중치 전이 시 실제 성능 차이 — 실험 전까진 추정일 뿐.
-6. (새로) 하나의 Python 환경에서 `carla`와 DistillDrive를 같이 import하는 방법. 지금 `carla015`는 py3.7, DistillDrive `.venv`는 py3.8(torch 1.13). 또 Zoo는 자체 `mmcv` 패키지를 들고 있어 진짜 mmcv와 이름이 겹침 → agent는 Zoo를 sys.path에 넣지 않고 PID/route planner 파일만 경로로 읽는다.
-7. (새로) CARLA 이미지를 학습 때와 같은 JPEG로 압축할지(VAD는 품질 20으로 압축, `vad_b2d_agent.py:277-282`). B2D 학습 이미지 형식을 본 뒤 결정.
+6. ~~`carla`와 DistillDrive를 한 환경에서 import~~ → **해결(확인, 2026-12-03)**. PyPI에 `carla==0.9.15` py3.8 휠(`cp38-manylinux_2_27`)이 있다. 새 환경 `/workspace/yujung/envs/dd_carla38`(기존 `.venv`는 그대로, 그 site-packages를 `.pth`로 읽기만 하고 carla만 새로 설치, 172MB)에서 `import carla`(0.9.15)와 torch 1.13.0+cu116, mmcv 1.7.1, mmdet 2.28.2, `projects.mmdet3d_plugin` import가 한 프로세스에서 된다(CPU에서만 확인). 그래서 py3.7 환경은 만들 필요 없음. **남은 일**: leaderboard/scenario_runner 의존성(`py-trees==0.8.3`, `networkx==2.2`, `Shapely==1.7.1`, `numpy==1.18.4` 등, `Bench2Drive/leaderboard/requirements.txt`, `scenario_runner/requirements.txt`)을 이 환경에 넣어야 하는데, 고정 버전이 DistillDrive 쪽(numpy 등)과 겹칠 수 있어 설치 전에 충돌 확인 필요. Zoo의 자체 `mmcv` 패키지는 진짜 mmcv와 이름이 겹치므로 agent는 Zoo를 sys.path에 넣지 않고 PID/route planner 파일만 경로로 읽는다.
+7. CARLA 이미지 JPEG 압축 → **잠정: Zoo와 같게 품질 20으로 압축**(`vad_b2d_agent.py:277-282`). agent 옵션 `DD_JPEG_QUALITY`(기본 20, 0이면 끔). **Bench2Drive 데이터를 받으면 학습 이미지의 실제 압축 조건(형식, 품질)을 다시 확인하고 이 값을 맞춘다.** 참고: VAD는 RGB로 바꾼 배열을 그대로 `cv2.imencode`에 넣는데(채널 순서가 뒤바뀐 채 인코딩), agent는 BGR 그대로 인코딩한다(디스크의 jpg 파일과 같은 방식).
 
 ## 9. 결정 사항 (잠정, 2026-12-03)
 
@@ -135,7 +135,9 @@ DistillDrive 자체의 기존 3단계(teacher → 인식(stage1) → 증류(stag
 - 궤적: 모델 출력 `final_planning`(현재 명령의 6개 모드 중 선택된 것, 이미 누적). `to_positions()`가 이동량일 때만 cumsum.
 - 2안: `DD_PLAN2=1`이면 `select_plan2()`를 부르지만 지금은 아무것도 안 하고 None을 반환(자리만 있음). 채울 내용은 함수 설명에 적어 둠(`reselect_v3.choose`, variant v2, det ≥ 0.1, tau 0.25m).
 - 이미지는 BGR 그대로 넣음(학습 때 `mmcv.imread`가 BGR로 읽고 `NormalizeMultiviewImage(to_rgb=True)`가 RGB로 바꿈).
-- 첫 실행 전에 확인할 것: 8절 6·7, `Collect` 키 구성, route planner 기준 좌표(fsolve) 이식.
+- 이미지: CARLA BGR → JPEG 품질 20 왕복(`DD_JPEG_QUALITY`, 0이면 끔) → 모델.
+- 모델 생성은 `tools/test.py:22`와 같은 `mmdet.models.build_detector`(DistillDrive 환경에 mmdet3d는 없음).
+- 첫 실행 전에 확인할 것: leaderboard 의존성 설치(8절 6), `Collect` 키 구성, route planner 기준 좌표(fsolve) 이식.
 
 ---
 
