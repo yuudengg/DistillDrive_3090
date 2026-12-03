@@ -300,6 +300,17 @@ proc_std 민감도 (정지 흔들림 중앙값, 방향 차 중앙값):
 
 - `DD_GNSS_FILTER=1`: `_pose`에서 GNSS 위치를 `GnssKalman.step(pos, speed, compass)` 결과로 바꾼다. 이 값이 route planner, target, `T_global` 모두에 들어간다. 로그에는 `raw_pos`를 추가로 남긴다. **기본은 끔**이며, 첫 실행과 profile 실행 모두 끈 상태다.
 - `DD_LOG_GT_POSE=1`: `CarlaDataProvider.get_hero_actor().get_location()`의 x, y를 로그의 `gt_xy`에 기록한다. 평가 지표용이며 제어에는 쓰지 않는다.
+- **정답 위치가 주행에 들어가지 않는지 코드 확인 (2026-12-03)**: 들어가는 곳이 없다.
+  - `CarlaDataProvider`와 `gt_xy`는 agent 안에서 `run_step` 끝의 `if LOG_GT_POSE:` 블록에만 나온다. `grep -rn "gt_xy\|get_hero_actor\|CarlaDataProvider" tools/carla/`로 확인했다.
+  - 이 블록은 `control`을 다 만든 뒤에 실행되고, 값은 `self.log[-1]["gt_xy"]`에만 저장된다. `return control` 직전이라 이번 틱 제어에도 다음 틱에도 영향이 없다.
+  - 각 경로의 입력:
+    - 모델 입력: `_infer`가 받는 것은 카메라 이미지, `cmd`, `T_global`, `self.step`뿐이다.
+    - `T_global`: `_pose`에서 GNSS, 나침반, 속도계로만 만든다.
+    - GNSS 필터: `GnssKalman.step(raw GNSS pos, speed, compass)`.
+    - route planner와 target: `_pose`의 `pos`를 쓴다.
+    - PID: `traj`, `speed`, `target`을 받는다.
+    - `self.log`는 `destroy`에서 json으로 쓸 때만 읽힌다.
+  - 오프라인 스크립트(`gnss_filter_offline.py`)는 `gt_xy`를 오차 계산에만 쓰고, 필터 입력에는 넣지 않는다.
 
 ### 17.3 정답 위치로 본 필터 효과 (18절 profile 실행 `work_dirs/carla/profile_run/` 로그, `DD_LOG_GT_POSE=1`, 필터는 꺼진 채 주행)
 
