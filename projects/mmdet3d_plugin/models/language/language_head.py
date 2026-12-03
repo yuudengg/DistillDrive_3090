@@ -189,15 +189,17 @@ class LanguageHead(nn.Module):
     @torch.no_grad()
     def generate(self, batch: Dict, max_new_tokens: int = 48, **gen_kwargs) -> List[str]:
         emb, mask, _ = self._build(batch, with_target=False, padding_side="left")
-        gen_kwargs.setdefault("do_sample", False)
-        out = self.lm.generate(
-            inputs_embeds=emb,
-            attention_mask=mask,
-            max_new_tokens=max_new_tokens,
-            pad_token_id=self.tokenizer.pad_token_id,
+        # Qwen chat checkpoints ship a sampling generation_config (do_sample, top_p 0.8, top_k 20, repetition_penalty).
+        # Greedy decoding must not inherit it: repetition_penalty also applies with do_sample=False and pushes the
+        # LM away from words the template repeats ("its path ... its own lane"). Start from library defaults instead.
+        from transformers import GenerationConfig
+
+        gen_cfg = GenerationConfig(
+            do_sample=False, num_beams=1, temperature=1.0, top_p=1.0, top_k=50, repetition_penalty=1.0,
+            max_new_tokens=max_new_tokens, pad_token_id=self.tokenizer.pad_token_id,
             eos_token_id=self.tokenizer.eos_token_id,
-            **gen_kwargs,
         )
+        out = self.lm.generate(inputs_embeds=emb, attention_mask=mask, generation_config=gen_cfg, **gen_kwargs)
         # with inputs_embeds only, generate() returns just the new tokens
         return [t.strip() for t in self.tokenizer.batch_decode(out, skip_special_tokens=True)]
 

@@ -7,10 +7,15 @@
 Reported
   rougeL        : word-level ROUGE-L F1 against the VLM label (weak proxy: wording can differ and still be right)
   consistency   : does the generated reason mention the action (turn left / slow down ...)?   0..1
+                  with --predict-action this is checked against the LM's OWN meta-action (self-consistency);
+                  consistency_gt checks the same reason against the GT meta-action
   valid_rate    : fraction passing validate_reason (length, no 'the image', ...)
   meta acc      : accuracy of the 1st-pass trajectory's meta-action vs the GT meta-action
                   (lateral-only and full 12-class)  -> tells you how good the thing the language is conditioned on is
   lm meta acc   : (--predict-action) accuracy of the meta-action the LM itself wrote vs GT, and parse_fail rate
+                  lm_meta_macro_acc = mean per-class recall over the GT classes present (majority-class guessing
+                  scores 1/#classes here, not the majority share); lm_meta_pred_hist / gt_hist show where it collapses
+  text route (--pkl): meta_acc_12 / meta_acc_lateral are left out, the input meta-action IS the GT there
 """
 import argparse
 import json
@@ -47,7 +52,7 @@ def main():
     ap.add_argument("--tiny", action="store_true")
     ap.add_argument("--labels", required=True)
     ap.add_argument("--packets", default=None, help="packet dir (embedding route)")
-    ap.add_argument("--pkl", default=None, help="nuScenes info pkl (text route; meta acc is then trivially 1.0)")
+    ap.add_argument("--pkl", nargs="+", default=None, help="nuScenes info pkl(s) (text route; meta acc is then trivially 1.0)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--meta-source", choices=["gt", "pred"], default="pred")
     ap.add_argument("--with-objects", action="store_true")
@@ -92,7 +97,10 @@ def main():
     head.eval()
 
     loader = DataLoader(ds, batch_size=args.batch_size, shuffle=False, collate_fn=lang.collate_fn)
+    from collections import Counter, defaultdict
+
     rows, rl, cons, valid, acc12, acc_lat, lm_acc, parse_fail = [], [], [], [], [], [], [], []
+    cons_gt, per_class, pred_hist, gt_hist = [], defaultdict(list), Counter(), Counter()
     for batch in loader:
         preds = head.generate(ds_mod.move_batch(batch, device), max_new_tokens=args.max_new_tokens)
         for i, text in enumerate(preds):
@@ -105,9 +113,13 @@ def main():
                 text = res.reason or ""
                 parse_fail.append(float(lm_meta is None))
                 lm_acc.append(float(lm_meta == gt))
+                per_class[gt].append(float(lm_meta == gt))
+                pred_hist[lang.action_tag(lm_meta) if lm_meta is not None else "parse_fail"] += 1
+                gt_hist[lang.action_tag(gt)] += 1
                 meta = gt if lm_meta is None else lm_meta
             rl.append(rouge_l(batch["reason"][i], text))
             cons.append(lang.action_consistency(text, meta))
+            cons_gt.append(lang.action_consistency(text, gt))
             valid.append(float(lang.validate_reason(text)))
             acc12.append(float(gt == pr))
             acc_lat.append(float(gt // 4 == pr // 4))
@@ -118,10 +130,15 @@ def main():
     def mean(x):
         return sum(x) / max(len(x), 1)
 
-    summary = dict(n=len(rows), rougeL=mean(rl), consistency=mean(cons), valid_rate=mean(valid),
-                   meta_acc_12=mean(acc12), meta_acc_lateral=mean(acc_lat))
+    summary = dict(n=len(rows), rougeL=mean(rl), consistency=mean(cons), consistency_gt=mean(cons_gt),
+                   valid_rate=mean(valid))
+    if not args.pkl:  # text route: pred == gt by construction, these would always be 1.0
+        summary.update(meta_acc_12=mean(acc12), meta_acc_lateral=mean(acc_lat))
     if args.predict_action:
-        summary.update(lm_meta_acc_12=mean(lm_acc), parse_fail_rate=mean(parse_fail))
+        summary.update(lm_meta_acc_12=mean(lm_acc), lm_meta_macro_acc=mean([mean(v) for v in per_class.values()]),
+                       parse_fail_rate=mean(parse_fail),
+                       lm_meta_per_class={lang.action_tag(k): round(mean(v), 4) for k, v in sorted(per_class.items())},
+                       lm_meta_pred_hist=dict(pred_hist.most_common()), gt_hist=dict(gt_hist.most_common()))
     print(json.dumps(summary, indent=2))
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     with open(args.out, "w", encoding="utf-8") as f:
