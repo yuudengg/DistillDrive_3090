@@ -327,7 +327,7 @@ proc_std 민감도 (정지 흔들림 중앙값, 방향 차 중앙값):
   - 0.5초 이동량 비율 중앙값: 1.084 → 1.014
   - 방향 차 중앙값: 15.1 → 2.5°
 
-## 18. 추론 262ms 나눠 재기 계획 (아직 실행 안 함)
+## 18. 추론 262ms 나눠 재기 (계획 → 18.1에 결과)
 
 **재는 구간** (`_infer` 안, 각 구간 앞뒤로 `torch.cuda.synchronize()` 후 `time.perf_counter()`):
 
@@ -344,6 +344,41 @@ proc_std 민감도 (정지 흔들림 중앙값, 방향 차 중앙값):
 - 같은 route 28035로 1회 실행. 처음 3회는 워밍업이라 빼고 나머지의 평균·중앙값·p90.
 - 비교 기준: nuScenes 데이터로 잰 E 추론(이전 feasibility 측정, repo 정밀도 약 91ms, 다만 그때는 matmul 패치 등 조건이 다를 수 있음). 모델 구간이 이보다 훨씬 크면 CARLA와 GPU를 같이 쓰는 영향(CARLA 렌더링과 경쟁)으로 본다.
 - 확인할 가설: (a) CPU 쪽(JPEG + PIL resize 6장)이 큰 몫, (b) CARLA와 GPU 경쟁, (c) `InstanceQueue.prepare_motion` 원본 broadcast(900×900×256) 경로가 matmul 패치 없이 돌아서 느림(feasibility 기록상 matmul로 바꾸면 약 −10.6ms).
+
+### 18.1 결과 (2026-12-03 12:51~12:56, `work_dirs/carla/profile_run/`)
+
+- **조건**:
+  - `RUN_NAME=profile_run DD_PROFILE=1 DD_LOG_GT_POSE=1 DD_GNSS_FILTER=0`. 나머지(route 28035, E 시드 0, INFER_EVERY 10, JPEG q20, HOLD raw)는 첫 실행과 같다.
+  - 단, 코드에는 이번에 **matmul 패치(b13eb67)가 들어갔다**.
+- **실행 전 확인**: GPU 411MiB(guest 원격 데스크톱 260MiB만), CarlaUE4 프로세스 없음, 포트 2000/8000 비어 있음.
+- **실행 후**: evaluator 종료 코드 0, CARLA는 evaluator가 정리해서 남은 프로세스가 없다.
+- **추론 시간**: 추론 400회 중 첫 회(워밍업)를 뺀 399회 기준.
+
+| 구간 | 중앙값 | 평균 | p95 | 비율 |
+|---|---|---|---|---|
+| 1 JPEG 왕복 (6장 1600×900, q20, 인코딩+디코딩) | **118.4ms** | 119.2 | 124.0 | 47% |
+| 2 전처리 (pipeline: resize/crop, normalize, adaptor, collect) | **60.6ms** | 61.1 | 62.9 | 24% |
+| 3 collate + scatter (GPU 전송) | 1.7ms | 1.7 | 1.9 | 1% |
+| 4 모델 forward | **68.8ms** | 69.1 | 70.1 | 27% |
+| 5 후처리 | 0.0ms | 0.0 | 0.0 | 0% |
+| 합계 (`t_infer_ms`) | 250.5ms | 251.9 | 258.4 | |
+
+- **워밍업 1회**: 1,098ms(모델 859ms, collate 21ms). 첫 실행의 워밍업은 1,605ms였다.
+- **틱당 시간**: 추론 없는 틱 47ms, 추론 틱 298ms. 첫 실행은 각각 49ms, 311ms였다.
+- **가설 판정** (위 (a), (b), (c)):
+  - (a) **맞음.** CPU 쪽(JPEG + 전처리)이 179ms로 71%를 차지한다.
+    - JPEG 왕복은 평가를 학습 이미지 압축에 맞추려는 것이라 없애면 안 된다. 대신 줄일 수 있다:
+      - `cv2.imencode/imdecode`를 스레드 6개로 병렬화한다.
+      - resize를 먼저 하고 JPEG를 나중에 하는 식으로 순서를 바꾸는 방법은 학습과 달라져서 안 된다.
+    - 전처리는 PIL resize 6장이 주된 부분으로 보인다. cv2 resize나 GPU resize로 바꿀 수 있다.
+  - (b) **크지 않다.** 모델 forward는 69ms로, nuScenes에서 잰 약 91ms(repo 정밀도, 조건 다름)보다 오히려 작다. CARLA와 GPU를 같이 쓰는 영향은 뚜렷하지 않다.
+  - (c) **패치 효과 확인.**
+    - 합계 평균이 262 → 252ms로 줄었다. 이번에는 동기화를 4번 더 했는데도 줄었다. matmul 기록(약 −10.6ms)과 맞는다.
+    - E 프로세스 GPU 메모리 최대도 3,424 → 2,632MiB로 줄었다(900×900×256 broadcast 제거). CARLA는 7,541MiB였다.
+- **주행 결과** (참고, 같은 조건이어도 시뮬레이션이 결정적이지 않다):
+  - DS 34.20 / RC 85.1% / penalty 0.402.
+  - 위반: 펜스 충돌 1, 신호 위반 1, 경로 차선 이탈 12.0m(11.67%), 최저 속도 위반 15.
+  - 상태 `Failed - TickRuntime`(4,000틱 상한), 정지 시간 79%.
 
 ---
 

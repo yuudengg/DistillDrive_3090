@@ -46,6 +46,7 @@ HOLD_MODE = os.environ.get("DD_HOLD_MODE", "raw")        # raw: reuse last traj 
 JPEG_QUALITY = int(os.environ.get("DD_JPEG_QUALITY", 20))  # 0 = off. 20 = Zoo VAD (vad_b2d_agent.py:277-282)
 SAVE_PATH = os.environ.get("SAVE_PATH")
 GNSS_FILTER = os.environ.get("DD_GNSS_FILTER", "0") == "1"  # Kalman: speed+compass predict, GNSS correct (17)
+PROFILE = os.environ.get("DD_PROFILE", "0") == "1"          # per-stage inference timing with cuda sync (18)
 LOG_GT_POSE = os.environ.get("DD_LOG_GT_POSE", "0") == "1"  # log the true ego xy (log only, never used to drive)
 
 CAMS = ["CAM_FRONT", "CAM_FRONT_RIGHT", "CAM_FRONT_LEFT", "CAM_BACK", "CAM_BACK_LEFT", "CAM_BACK_RIGHT"]
@@ -294,21 +295,35 @@ class DistillDriveAgent(autonomous_agent.AutonomousAgent):
         return cmd, raw, rot @ d                                         # vad_b2d_agent.py:372-373
 
     # ------------------------------------------------------------------ model
+    def _tick(self, name):
+        """DD_PROFILE: close the current stage (cuda sync, so GPU work is charged to the stage that queued it)."""
+        if PROFILE:
+            torch.cuda.synchronize()
+            t = time.perf_counter()
+            self._prof[name] = (t - self._prof_t) * 1000.0
+            self._prof_t = t
+
     def _infer(self, input_data, cmd, T_global):
+        if PROFILE:
+            self._prof, self._prof_t = {}, time.perf_counter()
         # CARLA gives BGRA. Keep BGR: training read images with mmcv.imread (BGR, loading.py:61) and
         # NormalizeMultiviewImage(to_rgb=True) flips to RGB itself. (VAD converts to RGB because its pipeline differs.)
         # JPEG round trip like Zoo VAD (quality 20) so closed-loop images look like the jpg training images.
         # Recheck the real compression of the B2D training images once the data is downloaded (PORTING_PLAN 8.7).
         imgs = [jpeg_roundtrip(np.ascontiguousarray(input_data[c][1][:, :, :3]), JPEG_QUALITY).astype(np.float32)
                 for c in CAMS]
+        self._tick("jpeg")
         onehot = np.zeros(3, dtype=np.float32)
         onehot[cmd] = 1
         results = dict(img=imgs, lidar2img=[np.array(LIDAR2IMG[c]) for c in CAMS], lidar2global=T_global,
                        timestamp=self.step / 20.0, aug_config=dict(AUG_CONFIG), gt_ego_fut_cmd=onehot)
         data = self.pipeline(results)
+        self._tick("pipeline")
         from mmcv.parallel import collate, scatter
         data = scatter(collate([data], samples_per_gpu=1), [torch.cuda.current_device()])[0]
+        self._tick("collate_scatter")
         out = self.model(return_loss=False, rescale=True, **data)[0]["img_bbox"]
+        self._tick("model")
         # final_planning: mode with the best (collision-rescored, use_rescore=True) score among the 6 modes of
         # cmd (decoder.py:170 selects by data['gt_ego_fut_cmd']), already cumsummed (decoder.py:134).
         traj = to_positions(out["final_planning"].numpy(), is_delta=False)
@@ -316,6 +331,7 @@ class DistillDriveAgent(autonomous_agent.AutonomousAgent):
             alt = select_plan2(out, cmd)
             if alt is not None:
                 traj = to_positions(alt, is_delta=False)
+        self._tick("post")
         return traj
 
     def _held_traj(self, T_global):
@@ -337,13 +353,14 @@ class DistillDriveAgent(autonomous_agent.AutonomousAgent):
         pos, compass, speed, T_global = self._pose(input_data)
         cmd, raw_cmd, target = self._command(pos, compass)
 
-        inferred, t_infer_ms = False, None
+        inferred, t_infer_ms, prof = False, None, None
         if self.last_traj is None or self.step % INFER_EVERY == 0:
             torch.cuda.synchronize()
             t0 = time.perf_counter()
             self.last_traj = self._infer(input_data, cmd, T_global)
             torch.cuda.synchronize()
             t_infer_ms = (time.perf_counter() - t0) * 1000.0
+            prof = dict(self._prof) if PROFILE else None
             self.last_T_global, self.last_cmd, inferred = T_global, cmd, True
         traj = self._held_traj(T_global)
 
@@ -362,6 +379,8 @@ class DistillDriveAgent(autonomous_agent.AutonomousAgent):
                              traj=traj.tolist(), steer=control.steer, throttle=control.throttle, brake=control.brake))
         if self.kf is not None:
             self.log[-1]["raw_pos"] = [float(self._raw_pos[0]), float(self._raw_pos[1])]
+        if prof is not None:
+            self.log[-1]["prof_ms"] = prof
         if LOG_GT_POSE:
             from srunner.scenariomanager.carla_data_provider import CarlaDataProvider
             loc = CarlaDataProvider.get_hero_actor().get_location()
