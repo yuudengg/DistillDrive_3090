@@ -1,7 +1,7 @@
 # DistillDrive → Bench2Drive(CARLA) 폐루프 평가 이식 계획 (초안)
 
 표시: **(확인)** = 코드를 직접 읽거나 실제로 실행해서 검증한 내용, **(추정)** = 확인된 사실을 바탕으로 한 판단, **(잠정 결정)** = 팀이 일단 정한 것, 데이터를 본 뒤 바뀔 수 있음.
-2026-11-27 작성, 2026-12-03 갱신(코드 확인 결과와 잠정 결정 반영, 10·11절 추가, 13절 실행 환경).
+2026-11-27 작성, 2026-12-03 갱신(코드 확인 결과와 잠정 결정 반영, 10·11절 추가, 13절 실행 환경, 14절 입력 키, 15절 첫 실행 계획).
 관련 코드: `/workspace/yujung/Bench2Drive`(`0.0.4`, `55831bf`), `/workspace/yujung/Bench2DriveZoo`(`uniad/vad`, `498c1f7`). 학습 데이터는 아직 안 받음.
 아래 경로는 따로 적지 않으면 `Bench2DriveZoo/` 기준이다. `B2D_vad_dataset.py` = `mmcv/datasets/B2D_vad_dataset.py`, VAD config = `adzoo/vad/configs/VAD/VAD_base_e2e_b2d.py`.
 
@@ -137,7 +137,9 @@ DistillDrive 자체의 기존 3단계(teacher → 인식(stage1) → 증류(stag
 - 이미지는 BGR 그대로 넣음(학습 때 `mmcv.imread`가 BGR로 읽고 `NormalizeMultiviewImage(to_rgb=True)`가 RGB로 바꿈).
 - 이미지: CARLA BGR → JPEG 품질 20 왕복(`DD_JPEG_QUALITY`, 0이면 끔) → 모델.
 - 모델 생성은 `tools/test.py:22`와 같은 `mmdet.models.build_detector`(DistillDrive 환경에 mmdet3d는 없음).
-- 첫 실행 전에 확인할 것: `Collect` 키 구성, route planner 기준 좌표(fsolve) 이식. (leaderboard 의존성은 설치됨, 13절)
+- route planner 기준 좌표(fsolve)는 `vad_b2d_agent.py:173-194`를 그대로 옮김(`_init`). 입력 키는 14절에서 확인.
+- 가중치 로딩은 `tools/feasibility/common.py`(exp/lang-dump)의 `build_model(deploy=True)`와 같음: teacher 제외(`with_distillation=False`), 줄인 decoder 층만 unexpected로 허용(`strict=False`, 나머지는 assert), config에 `fp16`이 있으면 `wrap_fp16_model`. config의 상대 경로(plan anchor `data/kmeans/...`) 때문에 모델 생성 동안만 DistillDrive 루트로 cwd를 옮김.
+- E config 사본: `tools/carla/configs/e_det6_map4.py`(exp/lang-dump의 `tools/feasibility/configs/stage2_distribution_det6_map4.py`와 같은 내용).
 
 ## 13. 실행 환경 `dd_carla38` (2026-12-03 설치, CPU에서 import만 확인)
 
@@ -172,7 +174,67 @@ DistillDrive 자체의 기존 3단계(teacher → 인식(stage1) → 증류(stag
 - import 확인(PYTHONPATH = DistillDrive 루트, `$CARLA_ROOT/PythonAPI`, `$CARLA_ROOT/PythonAPI/carla`, `Bench2Drive/leaderboard`, `leaderboard/team_code`, `scenario_runner`. `run_evaluation.sh`의 py3.7 egg 경로는 빼야 함):
   - `leaderboard.leaderboard_evaluator`, `scenarios.scenario_manager`, `scenarios.route_scenario`, `autoagents.autonomous_agent`, `autoagents.agent_wrapper`, `envs.sensor_interface`, `utils.statistics_manager`, `utils.route_parser`, `srunner.scenariomanager.carla_data_provider`, `srunner.tools.route_manipulation`, `agents.navigation.global_route_planner`, `srunner.scenarios.*`·`leaderboard.scenarios.*` 전부 OK.
   - 같은 프로세스에서 torch 1.13.0+cu116, mmcv 1.7.1, mmdet 2.28.2, `projects.mmdet3d_plugin`, carla 0.9.15, `tools/carla/distilldrive_b2d_agent.py`(모듈 import만) OK.
+- **opencv 4.8.1, Shapely 1.8.5를 고정 버전(4.2.0.32, 1.7.1) 대신 사용. 첫 실행에서 이미지 처리나 도형 관련 에러가 나면 이 차이를 먼저 확인.**
 - CARLA 서버 연결, GPU, 실제 경로 실행은 아직 안 해 봄.
+
+## 14. 모델 입력 키: agent가 다 채우는지 (2026-12-03 코드 확인 + CPU 전처리 시험)
+
+추론 때 모델이 실제로 읽는 키만 추렸다(`projects/mmdet3d_plugin/models` 전체 grep). `gt_ego_fut_trajs/masks`, `gt_agent_fut_*`, `gt_map_*`, `ego_status`는 `self.training` 안 또는 손실에서만 읽고(`motion_planning_head.py:397-401`, `:817-838`), `focal`은 학습 때 depth branch에서만 쓴다(`distilldrive.py:85-86`). `ego_status`는 추론 때 입력이 아니라 모델이 예측한 이전 상태를 쓴다(`instance_queue.py:174`).
+
+| 키 (Collect 이후) | 쓰는 곳 | nuScenes 평가 때 값 | agent에서 채우는 값 | CARLA에서 바로 얻을 수 있나 |
+|---|---|---|---|---|
+| `img` [1, 6, 3, 256, 704] | backbone | jpg 파일 6장(`mmcv.imread` BGR) → resize 0.44, crop(0, 140, 704, 396), normalize | CARLA 카메라 6대(1600x900, BGRA→BGR) → JPEG q20 왕복 → 같은 resize/crop/normalize | 예 |
+| `projection_mat` [1, 6, 4, 4] | deformable 샘플링(`blocks.py:127`) | 캘리브레이션 `lidar2img` × resize/crop 행렬 | VAD의 B2D 고정 `lidar2img`(`vad_b2d_agent.py:106-131`) × 같은 resize/crop 행렬 | 예 (센서 배치가 고정이라 상수) |
+| `image_wh` [1, 6, 2] | 위와 같음 | (704, 256) | `ResizeCropFlipImage`가 계산 → (704, 256) | 예 |
+| `timestamp` | 시간 전파(`instance_bank.py:94-95`) | 실제 시각(초), 2Hz 키프레임 → 간격 0.5초 | `step / 20`, 10틱마다 추론 → 간격 0.5초 | 예 |
+| `img_metas.T_global`, `T_global_inv` | 이전 프레임 인스턴스를 현재 좌표로 옮김(`instance_bank.py:103`, `instance_queue.py:66`) | nuScenes 위치 추정값(ego2global × lidar2ego) | GNSS → xy, 나침반 → yaw로 ego2world를 만들고 × B2D `lidar2ego`(VAD와 같음) | **간접** (아래 ①) |
+| `gt_ego_fut_cmd` [1, 3] | 18개 후보 중 명령 고르기(`decoder.py:170`) | **정답 미래 궤적 끝점 x로 만든 값**(`nuscenes_converter.py:387-392`, 3초 뒤 좌우 2m) | route planner의 RoadOption → `CMD_MAP` | **뜻이 다름** (아래 ②) |
+| (`ego_status`) | 추론 때 안 씀 | CAN bus | 안 채움 | 해당 없음 |
+
+CPU 시험(가짜 이미지, GPU 없음): 위 3단계 + Collect를 통과하고 collate 후 모양이 위 표와 같음. `AUG_CONFIG` = resize 0.44, crop (0, 140, 704, 396)으로 데이터셋 test 분기(`nuscenes_3d_dataset.py:233`)와 같다. 카메라 순서(`CAMS`)도 nuScenes info와 같다(FRONT, FRONT_RIGHT, FRONT_LEFT, BACK, BACK_LEFT, BACK_RIGHT).
+
+**CARLA에서 바로 얻을 수 없거나 뜻이 다른 것**
+- ① **자세(T_global)**: nuScenes는 위치 추정 결과를 쓰지만 SENSORS 트랙은 시뮬레이터 정답 자세를 쓸 수 없다. 제안: VAD처럼 GNSS + 나침반으로 만든다(구현됨). GNSS가 흔들리면 이전 프레임 정보를 옮길 때 오차가 생기므로, 첫 실행 로그에서 연속 프레임 간 이동량이 속도 × 0.5초와 맞는지 본다.
+- ② **명령(gt_ego_fut_cmd)**: nuScenes 학습·평가 명령은 정답 미래 궤적에서 만든 값이라 사실상 "3초 뒤 2m 이상 옆으로 가는지"다. CARLA 명령은 경로상 다음 교차로/차선 변경 지시라서 뜻이 다르다(예: 교차로 30m 전부터 LEFT가 나오면 아직 직진 중인데 좌회전 후보를 고름). 제안: 첫 실행은 그대로 `CMD_MAP`을 쓰고 로그에 원래 RoadOption과 매핑값을 남긴다(구현됨). B2D로 다시 학습할 때 info의 명령을 같은 `CMD_MAP`으로 만들면 학습과 평가의 뜻이 같아진다(9.1). nuScenes 가중치 E로 돌리는 첫 실행에서는 이 차이로 회전 장면 성능이 나쁠 수 있음을 감안한다.
+- ③ **이미지 도메인**: nuScenes 실사진 대신 CARLA 렌더링, 카메라 배치·화각도 다름(5절). 첫 실행은 동작 확인용이라 그대로 간다.
+
+## 15. CARLA 첫 실행 계획 (아직 실행 안 함, 실행 전 사용자 확인 필요)
+
+**목표**: 운전을 잘하는지가 아니라, **agent가 에러 없이 경로 끝까지(또는 시간 초과까지) 돌고 leaderboard가 점수(Driving Score, Route Completion, 벌점)를 계산해서 결과 json을 쓰는지** 확인.
+
+| 항목 | 값 |
+|---|---|
+| 환경 | `/workspace/yujung/envs/dd_carla38` (13절) |
+| 코드 | `exp/carla-smoke-test`를 **메인 DistillDrive 폴더에서 체크아웃**해서 실행. 빌드된 커스텀 연산 `projects/mmdet3d_plugin/ops/deformable_aggregation_ext.cpython-38-x86_64-linux-gnu.so`가 메인 폴더에만 있음(git 추적 안 됨, 임시 worktree에서는 plugin import 실패). 지금 메인 폴더는 `language-v72-labels` 브랜치라 체크아웃 전에 확인 필요 |
+| 가중치 | E 시드 0: `work_dirs/recover_stage2_distribution_det6_map4/iter_21096.pth` + `tools/carla/configs/e_det6_map4.py` |
+| 지도 / 경로 | Town01, `Bench2Drive/leaderboard/data/bench2drive220.xml`의 route **28035**(T_Junction, waypoint 25개, Town01 4개 중 가장 짧음). 이 route 하나만 담은 xml을 `tools/split_xml.py` 또는 직접 잘라서 `work_dirs/carla/route_28035.xml`로 만든다 |
+| 포트 | CARLA RPC **2000**, Traffic Manager **8000**(스모크 시험과 같음). evaluator가 `find_free_port`로 비어 있는 포트를 찾아 올림(`leaderboard_evaluator.py:202`) |
+| GPU | `CUDA_VISIBLE_DEVICES=0`, `--gpu-rank=0` |
+| 예상 GPU 메모리 | CARLA만 약 6.3GB(스모크 시험 `smoke_test_result.json`). E 단독 추론 메모리는 이전 측정값이 저장돼 있지 않음(동시 측정은 로딩과 겹쳐 신뢰도 낮음, 아래 참고). 추정: E 추론 3~5GB → **합계 약 10~12GB**, 3090 24GB 안 (추정) |
+| 예상 시간 | 서버 기동 대기 30초(`:207`) + 모델 로딩 + 경로 주행. 시나리오 상한 4,000틱 = 시뮬레이션 200초 |
+| 결과 | `--checkpoint=work_dirs/carla/first_run/result.json`, `SAVE_PATH=work_dirs/carla/first_run/` (agent 로그 `distilldrive_agent_log.json`) |
+
+**실행 명령 (초안, `/workspace/yujung/Bench2Drive`에서)**
+```bash
+export CARLA_ROOT=/workspace/simulator/CARLA/0.9.15
+export PYTHONPATH=/workspace/yujung/DistillDrive:$CARLA_ROOT/PythonAPI:$CARLA_ROOT/PythonAPI/carla:leaderboard:leaderboard/team_code:scenario_runner
+#   ^ run_evaluation.sh의 py3.7 carla egg 경로는 넣지 않는다 (dd_carla38의 carla 0.9.15 휠을 써야 함)
+export SCENARIO_RUNNER_ROOT=scenario_runner LEADERBOARD_ROOT=leaderboard CHALLENGE_TRACK_CODENAME=SENSORS
+export IS_BENCH2DRIVE=True SAVE_PATH=/workspace/yujung/DistillDrive/work_dirs/carla/first_run
+export DD_INFER_EVERY=10 DD_PLAN2=0 DD_JPEG_QUALITY=20 DD_HOLD_MODE=raw
+D=/workspace/yujung/DistillDrive
+CUDA_VISIBLE_DEVICES=0 /workspace/yujung/envs/dd_carla38/bin/python leaderboard/leaderboard/leaderboard_evaluator.py \
+  --routes=$D/work_dirs/carla/route_28035.xml --repetitions=1 --track=SENSORS \
+  --checkpoint=$SAVE_PATH/result.json --agent=$D/tools/carla/distilldrive_b2d_agent.py \
+  --agent-config="$D/tools/carla/configs/e_det6_map4.py+$D/work_dirs/recover_stage2_distribution_det6_map4/iter_21096.pth" \
+  --debug=0 --resume=False --port=2000 --traffic-manager-port=8000 --gpu-rank=0
+```
+
+**실행 전 확인 (사용자에게 확인받기)**
+1. `nvidia-smi`로 GPU 사용량, 다른 사람의 CARLA 프로세스(`ps -eo user,pid,args | grep CarlaUE4`)가 있는지 본다.
+2. **주의**: evaluator는 에러로 끝나면 `-graphicsadapter=0`이 들어간 프로세스를 사용자 구분 없이 `kill -9`하려고 한다(`leaderboard_evaluator.py:500-503`). 권한상 다른 사람 프로세스는 죽지 않겠지만, 같은 GPU에서 내 다른 CARLA가 돌고 있으면 같이 죽는다. `tools/clean_carla.sh`는 `killall -9 -r CarlaUE4-Linux`라서 쓰지 않는다.
+3. 메인 DistillDrive 폴더를 `exp/carla-smoke-test`로 체크아웃해도 되는지(작업 중인 변경 없음 확인).
+4. 결과를 볼 곳: `result.json`의 `_checkpoint.records[0]`(점수, 벌점, 상태), agent 로그의 `inferred` 간격(10틱), `raw_cmd`/`cmd`, 첫 몇 번의 `traj`가 앞쪽(y>0)을 향하는지.
 
 ---
 
