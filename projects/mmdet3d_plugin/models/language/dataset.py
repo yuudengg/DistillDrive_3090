@@ -6,7 +6,7 @@ import torch
 from torch.utils.data import Dataset
 
 from .packet import load_packet
-from .prompt import describe_objects, scene_text_from_info, validate_reason
+from .prompt import describe_objects, scene_text_from_edump, scene_text_from_info, validate_reason
 
 
 class ReasonPacketDataset(Dataset):
@@ -116,6 +116,79 @@ class ReasonTextDataset(Dataset):
         self.stats = dict(kept=len(rows), missing_info=n_missing, invalid_reason=n_bad)
         if n_no_speed:  # labels made before current_speed was carried over: rerun prepare_reason_labels.py
             self.stats["no_speed"] = n_no_speed
+
+    def __len__(self):
+        return len(self.rows)
+
+    def __getitem__(self, idx) -> Dict:
+        row = self.rows[idx]
+        meta = int(row["meta_action"])
+        return {
+            "sample_token": row["sample_token"],
+            "text": self.texts[row["sample_token"]],
+            "meta_action": meta,
+            "gt_meta_action": meta,
+            "pred_meta_action": meta,
+            "objects": None,
+            "reason": row["reason"],
+        }
+
+
+def load_edump(dump_dir: str, split: str = None) -> Dict[str, dict]:
+    """model-E dump (tools/feasibility/lang_dump.py, exp/lang-dump) -> {sample_token: frame record}.
+
+    dump_dir = the --out of lang_dump.py (index.json + <split>/<scene>.pkl), or the <split> folder itself.
+    """
+    import glob
+    import pickle
+
+    paths = sorted(glob.glob(os.path.join(dump_dir, split or "", "*.pkl")))
+    if not paths and split is None:
+        paths = sorted(glob.glob(os.path.join(dump_dir, "*", "*.pkl")))
+    out = {}
+    for p in paths:
+        with open(p, "rb") as f:
+            for rec in pickle.load(f):
+                out[rec["sample_token"]] = rec
+    return out
+
+
+class EdumpTextDataset(Dataset):
+    """Text route on the model-E dump: label jsonl rows + the scene text built from what E really sees
+    (its speed, the command, its detections) with the same formatter as the training text.
+
+    rule_meta: MetaActionHead rule on E's plan (plan "B" = after the risk reselection, driven; "A" = before), when
+    meta_head is given -> eval compares it with the LM's own action on the same samples (rule vs LM).
+    """
+
+    def __init__(self, label_file: str, dump_dir: str, plan: str = "B", split: str = None, validate: bool = True,
+                 max_samples: int = None, object_topn: int = 8, with_path: bool = False, meta_head=None):
+        frames = load_edump(dump_dir, split)
+        if not frames:
+            raise FileNotFoundError(f"no E dump frames (*.pkl) under {dump_dir}")
+        rows, texts, rule, n_missing, n_bad = [], {}, {}, 0, 0
+        with open(label_file, "r", encoding="utf-8") as f:
+            for line in f:
+                row = json.loads(line)
+                rec = frames.get(row["sample_token"])
+                if rec is None:
+                    n_missing += 1
+                    continue
+                if validate and not validate_reason(row["reason"]):
+                    n_bad += 1
+                    continue
+                texts[row["sample_token"]] = scene_text_from_edump(rec, topn=object_topn, plan=plan, with_path=with_path)
+                if meta_head is not None:
+                    import numpy as np
+
+                    traj = torch.as_tensor(np.asarray(rec[plan]["traj"], dtype=np.float32))  # [T, 2] positions
+                    delta = torch.cat([traj[:1], traj[1:] - traj[:-1]], 0)
+                    rule[row["sample_token"]] = int(meta_head(delta[None, None, None])["meta_action"][0, 0, 0])
+                rows.append(row)
+        if max_samples:
+            rows = rows[:max_samples]
+        self.rows, self.texts, self.rule = rows, texts, rule
+        self.stats = dict(kept=len(rows), missing_frame=n_missing, invalid_reason=n_bad, frames=len(frames), plan=plan)
 
     def __len__(self):
         return len(self.rows)

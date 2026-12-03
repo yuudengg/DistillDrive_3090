@@ -9,13 +9,18 @@ from .prompt import (
     clean_reason,
     describe_objects,
     describe_scene,
+    is_unknown_reason,
+    reason_lateral,
+    reason_longitudinal,
+    UNKNOWN_REASON,
+    scene_text_from_edump,
     scene_text_from_info,
     scene_text_from_packet,
     validate_reason,
 )
 from .projector import SceneProjector
 from .language_head import LanguageHead
-from .dataset import ReasonPacketDataset, ReasonTextDataset, collate_fn
+from .dataset import EdumpTextDataset, ReasonPacketDataset, ReasonTextDataset, collate_fn, load_edump
 from .meta_spec import NUM_META, meta_index, meta_name, meta_name_ko, split_meta, from_rls_index, to_rls_index
 from .output_parser import ParseResult, format_target, parse_output
 from .language_module import (
@@ -36,6 +41,8 @@ __all__ = [
     "LanguageHead",
     "ReasonPacketDataset",
     "ReasonTextDataset",
+    "EdumpTextDataset",
+    "load_edump",
     "collate_fn",
     "NUM_META_ACTIONS",
     "action_consistency",
@@ -46,6 +53,11 @@ __all__ = [
     "clean_reason",
     "describe_objects",
     "describe_scene",
+    "is_unknown_reason",
+    "reason_lateral",
+    "reason_longitudinal",
+    "UNKNOWN_REASON",
+    "scene_text_from_edump",
     "scene_text_from_info",
     "scene_text_from_packet",
     "validate_reason",

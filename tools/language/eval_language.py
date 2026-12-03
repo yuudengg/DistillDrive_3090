@@ -19,6 +19,11 @@ Reported
   unknown       : rows whose label reason says "unknown" (labels prepared with --keep-unknown)
                   unknown_recall      = generated also says unknown on those rows (1 - recall = made-up reasons)
                   unknown_false_rate  = generated says unknown although the label gives a reason
+  consistency   : judged by an explicit turn / lane change and the first ego verb (prompt.action_consistency);
+                  rows where the LM answers unknown are left out (consistency_n = rows judged)
+  E dump        : (--edump DIR, --predict-action) the LM input is built from the model-E dump (lang_dump.py on
+                  exp/lang-dump): E's speed, command and detections, same formatter as the training text.
+                  rule vs LM is then E's plan (--edump-plan, B = after risk reselection) with the stage2 rule thresholds
   rule vs LM    : (--rule-packets DIR, text route + --predict-action) the rule meta-action of the driving model's
                   1st-pass trajectory (packet "meta_action", e.g. the E model's dump) vs the LM's own action,
                   on the same samples:  rule_meta_acc_12 / lm_meta_acc_12_same  (+ macro).  LM higher -> the language
@@ -76,11 +81,24 @@ def main():
     ap.add_argument("--max-samples", type=int, default=None)
     ap.add_argument("--rule-packets", default=None,
                     help="packet dir of a driving model (e.g. E): compare its rule meta-action with the LM's (text route)")
+    ap.add_argument("--edump", default=None,
+                    help="model-E dump dir (lang_dump.py --out): LM input text from E's speed/command/detections, "
+                         "and rule (E's plan) vs LM action on the same samples")
+    ap.add_argument("--edump-split", default="val", help="split folder inside --edump")
+    ap.add_argument("--edump-plan", choices=["A", "B"], default="B", help="E plan for the rule: B = after risk reselection")
+    # rule on E's plan: same values as lang_packet_cfg.meta_action in projects/configs/stage2
+    ap.add_argument("--meta-acc-ratio", type=float, default=1.1)
+    ap.add_argument("--meta-dec-ratio", type=float, default=0.85)
+    ap.add_argument("--meta-speed-steps", type=int, default=1)
     args = ap.parse_args()
+    if args.edump and (args.pkl or args.packets or args.rule_packets):
+        ap.error("--edump is its own text route: leave out --pkl / --packets / --rule-packets")
+    if args.edump and not args.predict_action:
+        ap.error("--edump compares the rule with the LM's own action: use it with --predict-action")
     if args.rule_packets and not (args.pkl and args.predict_action):
         ap.error("--rule-packets compares against the LM's own action: use it with --pkl and --predict-action")
-    if bool(args.packets) == bool(args.pkl):
-        ap.error("give exactly one of --packets (embedding route) or --pkl (text route)")
+    if sum(map(bool, (args.packets, args.pkl, args.edump))) != 1:
+        ap.error("give exactly one of --packets (embedding route), --pkl (text route) or --edump (text route on E)")
 
     lang = load_language_package()
     from importlib import import_module
@@ -88,6 +106,13 @@ def main():
     ds_mod = import_module(lang.__name__ + ".dataset")
     if args.pkl:
         ds = lang.ReasonTextDataset(args.labels, args.pkl, validate=False, max_samples=args.max_samples)
+    elif args.edump:
+        from _compat import load_meta_action_module
+
+        rule_head = load_meta_action_module().MetaActionHead(
+            acc_ratio=args.meta_acc_ratio, dec_ratio=args.meta_dec_ratio, num_speed_steps=args.meta_speed_steps)
+        ds = lang.EdumpTextDataset(args.labels, args.edump, plan=args.edump_plan, split=args.edump_split,
+                                   validate=False, max_samples=args.max_samples, meta_head=rule_head)
     else:
         ds = lang.ReasonPacketDataset(
             args.labels, args.packets, meta_source=args.meta_source, with_objects=args.with_objects, lang=args.lang,
@@ -130,10 +155,16 @@ def main():
                 pred_hist[lang.action_tag(lm_meta) if lm_meta is not None else "parse_fail"] += 1
                 gt_hist[lang.action_tag(gt)] += 1
                 meta = gt if lm_meta is None else lm_meta
-            label_unknown = "unknown" in batch["reason"][i].lower()
-            (unk_hit if label_unknown else unk_false).append(float("unknown" in text.lower()))
+            label_unknown, gen_unknown = lang.is_unknown_reason(batch["reason"][i]), lang.is_unknown_reason(text)
+            (unk_hit if label_unknown else unk_false).append(float(gen_unknown))
             rule_meta = None
-            if args.rule_packets:
+            if args.edump:
+                rule_meta = ds.rule[batch["sample_token"][i]]
+                rule_acc.append(float(rule_meta == gt))
+                lm_same.append(float(lm_meta == gt))
+                rule_cls[gt].append(float(rule_meta == gt))
+                lm_cls[gt].append(float(lm_meta == gt))
+            elif args.rule_packets:
                 pkt_path = Path(args.rule_packets) / f"{batch['sample_token'][i]}.pt"
                 if pkt_path.exists():
                     rule_meta = int(lang.load_packet(str(pkt_path))["meta_action"])
@@ -144,8 +175,9 @@ def main():
                 else:
                     n_no_rule += 1
             rl.append(rouge_l(batch["reason"][i], text))
-            cons.append(lang.action_consistency(text, meta))
-            cons_gt.append(lang.action_consistency(text, gt))
+            if not gen_unknown:  # an unknown answer states no action on purpose
+                cons.append(lang.action_consistency(text, meta))
+                cons_gt.append(lang.action_consistency(text, gt))
             valid.append(float(lang.validate_reason(text)))
             acc12.append(float(gt == pr))
             acc_lat.append(float(gt // 4 == pr // 4))
@@ -158,8 +190,8 @@ def main():
         return sum(x) / max(len(x), 1)
 
     summary = dict(n=len(rows), rougeL=mean(rl), consistency=mean(cons), consistency_gt=mean(cons_gt),
-                   valid_rate=mean(valid))
-    if not args.pkl:  # text route: pred == gt by construction, these would always be 1.0
+                   consistency_n=len(cons), valid_rate=mean(valid))
+    if args.packets:  # embedding route only: on the text routes pred == gt by construction (always 1.0)
         summary.update(meta_acc_12=mean(acc12), meta_acc_lateral=mean(acc_lat))
     if args.predict_action:
         summary.update(lm_meta_acc_12=mean(lm_acc), lm_meta_macro_acc=mean([mean(v) for v in per_class.values()]),
@@ -168,7 +200,9 @@ def main():
                        lm_meta_pred_hist=dict(pred_hist.most_common()), gt_hist=dict(gt_hist.most_common()))
     summary.update(unknown_label_n=len(unk_hit), unknown_recall=mean(unk_hit) if unk_hit else None,
                    unknown_false_rate=mean(unk_false))
-    if args.rule_packets:
+    if args.edump:
+        summary.update(edump=args.edump, edump_plan=args.edump_plan, edump_missing_frame=ds.stats["missing_frame"])
+    if args.rule_packets or args.edump:
         summary.update(rule_n=len(rule_acc), rule_missing_packet=n_no_rule,
                        rule_meta_acc_12=mean(rule_acc), lm_meta_acc_12_same=mean(lm_same),
                        rule_meta_macro_acc=mean([mean(v) for v in rule_cls.values()]),

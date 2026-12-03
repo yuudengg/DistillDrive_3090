@@ -39,7 +39,7 @@ os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")  # DataLoader workers f
 def build_head(args, lang, corpus_for_tiny=None):
     lora_cfg = dict(r=args.lora_r, lora_alpha=2 * args.lora_r) if args.stage == 2 else None
     common = dict(scene_dim=args.scene_dim, traj_steps=args.traj_steps, lang=args.lang, lora_cfg=lora_cfg,
-                  predict_action=args.predict_action, input_mode="text" if args.pkl else "embed")
+                  predict_action=args.predict_action, input_mode="text" if args.pkl or getattr(args, "edump", None) else "embed")
     if args.tiny:
         from importlib import import_module
 

@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 import torch
 
-from test_language_pipeline import REASONS, ROOT, lang, make_builder, make_inputs, tiny
+from test_language_pipeline import REASONS, ROOT, lang, load_meta_action_module, make_builder, make_inputs, tiny
 
 pytest.importorskip("peft")
 TOOLS = ROOT / "tools" / "language"
@@ -125,3 +125,30 @@ def test_train_script_text_route(text_data, tmp_path):
     assert summ["unknown_label_n"] == 0 and summ["unknown_recall"] is None
     r = subprocess.run([a for a in ev if a != "--predict-action"] + ["--rule-packets", str(rule)], **run)
     assert r.returncode != 0 and "--rule-packets" in r.stderr
+
+    # E dump route: LM input from model E's speed / command / detections, rule on E's plan B vs the LM
+    dump = tmp_path / "edump"
+    (dump / "val").mkdir(parents=True)
+    recs = []
+    for i in range(3):  # tok3 has no frame -> missing_frame
+        boxes = np.zeros((4, 10), dtype=np.float32)
+        boxes[:, :2] = [[3.0, 10.0 + i], [-2.0, 5.0], [1.0, 1.0], [0.0, 30.0]]
+        straight = np.stack([np.zeros(6), np.arange(1, 7) * (1.0 + i)], 1).astype(np.float32)
+        recs.append(dict(sample_token=f"tok{i}", scene_token="sc0", cmd=i % 3, ego=dict(speed=2.0 * i, can_bus_available=True),
+                         det=dict(boxes=boxes, labels=np.array([0, 8, 0, 0]), cls_scores=np.array([0.9, 0.8, 0.1, 0.9])),
+                         A=dict(traj=straight), B=dict(traj=straight), plan=dict(traj=np.zeros((18, 6, 2)))))
+    with open(dump / "val" / "sc0.pkl", "wb") as f:
+        pickle.dump(recs, f)
+    ds = lang.EdumpTextDataset(str(text_data / "labels.jsonl"), str(dump), split="val",
+                               meta_head=load_meta_action_module().MetaActionHead())
+    assert ds.stats["kept"] == 3 and ds.stats["missing_frame"] == 1
+    assert ds[1]["text"].startswith("Ego: speed 2.0 m/s, command turn left")
+    assert "Planned path" not in ds[1]["text"] and "pedestrian" in ds[1]["text"]
+    assert set(ds.rule) == {"tok0", "tok1", "tok2"} and all(m // 4 == 2 for m in ds.rule.values())  # straight plans
+    evd = [a for a in ev if a not in ("--pkl", str(text_data / "infos.pkl"))]
+    r = subprocess.run(evd + ["--edump", str(dump), "--out", str(tmp_path / "ed.jsonl")], **run)
+    assert r.returncode == 0, r.stderr
+    summ = json.loads((tmp_path / "ed.jsonl.summary.json").read_text())
+    assert summ["n"] == 3 and summ["rule_n"] == 3 and summ["edump_plan"] == "B" and summ["edump_missing_frame"] == 1
+    r = subprocess.run(ev + ["--edump", str(dump)], **run)
+    assert r.returncode != 0 and "--edump" in r.stderr

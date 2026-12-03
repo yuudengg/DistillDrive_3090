@@ -93,7 +93,9 @@ def build_target(reason: str) -> str:
 # optional: textual object list from detected agents (ablation lever, off by default)
 # ----------------------------------------------------------------------------------
 def _to_list(x):
-    return x.tolist() if hasattr(x, "tolist") else list(x)
+    if hasattr(x, "tolist"):
+        return x.tolist()
+    return list(x) if isinstance(x, (list, tuple)) else x  # plain scalar (E dump cmd is an int)
 
 
 def describe_objects(
@@ -216,6 +218,18 @@ def scene_text_from_packet(pkt: dict, topn: int = 8, with_path: bool = False) ->
                           traj=pkt["traj"] if with_path else None)
 
 
+def scene_text_from_edump(rec: dict, topn: int = 8, plan: str = "B", with_path: bool = False) -> str:
+    """Text from one frame of the model-E dump (tools/feasibility/lang_dump.py on exp/lang-dump), same format as
+    the training text: E's current speed (ego.speed = ego_status[6]), the command and E's detections.
+
+    plan ("B" = after the risk reselection, "A" = before) only matters with with_path=True (old input format).
+    """
+    det = rec["det"]
+    return describe_scene([b[:2] for b in _to_list(det["boxes"])], _to_list(det["labels"]), _to_list(det["cls_scores"]),
+                          topn=topn, speed=rec["ego"]["speed"], command=rec["cmd"],
+                          traj=rec[plan]["traj"] if with_path else None)
+
+
 # ----------------------------------------------------------------------------------
 # label generation prompt (for the offline vision-language model, e.g. Qwen2.5-VL)
 # ----------------------------------------------------------------------------------
@@ -262,24 +276,54 @@ def validate_reason(reason: str, min_words: int = 4, max_words: int = 60) -> boo
     return not any(b in low for b in _BANNED)
 
 
-_LAT_KEYS = {
-    "right": ("right",),
-    "left": ("left",),
-    # no "ahead": object descriptions ("car 10m ahead") made almost every reason count as going straight
-    "straight": ("straight", "forward", "continue", "proceed", "직진"),
+UNKNOWN_REASON = "The reason for the action is unknown from the visible scene."  # the label VLM's fixed sentence
+
+
+def is_unknown_reason(reason: str) -> bool:
+    """True if the reason is the 'no visible cause' answer (the lateral route sentence may come before it)."""
+    return "unknown from the visible scene" in (reason or "").lower()
+
+
+# consistency: what the reason says the EGO does, not words that happen to appear in an object description.
+# lateral: only an explicit turn / lane change counts ("a car 3m left" or "ahead" do not);
+#          straight = no turn / lane change mentioned.
+_TURN = {
+    "right": re.compile(r"\b(right turn|turns? right|turning right|lane change to the right|"
+                        r"chang(?:e|es|ing) lanes? to the right|(?:changes?|changing|moves?|moving|merges?|merging) (?:in)?to the right lane|우회전)"),
+    "left": re.compile(r"\b(left turn|turns? left|turning left|lane change to the left|"
+                       r"chang(?:e|es|ing) lanes? to the left|(?:changes?|changing|moves?|moving|merges?|merging) (?:in)?to the left lane|좌회전)"),
 }
-_LON_KEYS = {
-    "accelerate": ("accelerat", "speed up", "speeding up", "faster", "가속"),
-    "keep": ("steady", "constant", "maintain", "keep", "same speed", "유지"),
-    "decelerate": ("slow", "decelerat", "brak", "reduc", "감속"),
-    "stop": ("stop", "halt", "wait", "yield", "정지", "멈"),
+# longitudinal: the ego verb. "stop line" / "stop sign" are places, not the action, so they are not 'stop'.
+_LON_VERB = {
+    "accelerate": re.compile(r"\b(accelerat\w*|speeds? up|speeding up|starts? moving|starting to move|가속|출발)"),
+    "keep": re.compile(r"\b(keeps?|keeping|maintains?|maintaining|continues? at|steady speed|constant speed|"
+                       r"same speed|유지)"),
+    "decelerate": re.compile(r"\b(decelerat\w*|slows?|slowing|brak\w*|감속)"),
+    "stop": re.compile(r"\b(stops?(?! line| sign)|stopped|stopping|halts?|comes? to a stop|coming to a stop|정지|멈)"),
 }
+
+
+def reason_lateral(reason: str) -> str:
+    low = (reason or "").lower()
+    hits = [(m.start(), name) for name, pat in _TURN.items() for m in [pat.search(low)] if m]
+    return min(hits)[1] if hits else "straight"
+
+
+def reason_longitudinal(reason: str) -> Optional[str]:
+    """first ego verb in the reason -> accelerate / keep / decelerate / stop (None if there is none)."""
+    low = (reason or "").lower()
+    hits = [(m.start(), name) for name, pat in _LON_VERB.items() for m in [pat.search(low)] if m]
+    return min(hits)[1] if hits else None
 
 
 def action_consistency(reason: str, meta_action: int) -> float:
-    """Soft metric in {0, 0.5, 1}: does the reason mention the lateral / longitudinal part of the action?"""
+    """Soft metric in {0, 0.5, 1}: does the reason describe the lateral / longitudinal part of the action?
+
+    lateral: the turn / lane change the reason states (none = straight) equals the action's lateral part.
+    longitudinal: the first ego verb equals the action's longitudinal part (no verb = wrong).
+    Callers should leave unknown reasons out (is_unknown_reason): they state no action on purpose.
+    """
     lat, lon = split_meta_action(meta_action)
-    low = reason.lower()
-    lat_ok = any(k in low for k in _LAT_KEYS[LATERAL_NAMES[lat]])
-    lon_ok = any(k in low for k in _LON_KEYS[LONGITUDINAL_NAMES[lon]])
+    lat_ok = reason_lateral(reason) == LATERAL_NAMES[lat]
+    lon_ok = reason_longitudinal(reason) == LONGITUDINAL_NAMES[lon]
     return (float(lat_ok) + float(lon_ok)) / 2.0

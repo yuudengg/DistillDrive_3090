@@ -70,8 +70,18 @@ def test_consistency_and_validation():
     assert prompt.action_consistency("Turn left while slowing down for the crossing pedestrian.", left_slow) == 1.0
     assert prompt.action_consistency("Go straight because the road is clear.", left_slow) == 0.0
     straight_keep = 2 * 4 + 1
-    # "ahead" alone (object position) does not count as going straight any more
-    assert prompt.action_consistency("Keeping a steady speed with a car 10m ahead.", straight_keep) == 0.5
+    # no turn phrase means straight, so a label written for straight scores 1.0
+    assert prompt.action_consistency("Keeping a steady speed with a car 10m ahead.", straight_keep) == 1.0
+    # "stop line" / "stop sign" are objects, not the stop action
+    assert prompt.reason_longitudinal("Slowing down near the stop line.") == "decelerate"
+    assert prompt.reason_longitudinal("Coming to a stop behind the bus.") == "stop"
+    assert prompt.reason_lateral("Changing lanes to the right to pass the truck.") == "right"
+    assert prompt.reason_lateral("A car on the right is parked.") == "straight"
+    # a wrong action loses points
+    right_acc = 0 * 4 + 0
+    assert prompt.action_consistency("Keeping a steady speed with a car 10m ahead.", right_acc) == 0.0
+    assert prompt.is_unknown_reason(prompt.UNKNOWN_REASON)
+    assert not prompt.is_unknown_reason("Slowing down for a pedestrian.")
     assert prompt.validate_reason("Slowing down because a pedestrian is crossing ahead.")
     assert not prompt.validate_reason("In the image there is a car.")
     assert not prompt.validate_reason("ok")
