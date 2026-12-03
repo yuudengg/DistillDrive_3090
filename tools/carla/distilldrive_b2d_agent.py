@@ -13,7 +13,7 @@ PID). What differs from VAD (decisions in PORTING_PLAN.md section 9, provisional
 
 Run (later, not tested): leaderboard with  --agent tools/carla/distilldrive_b2d_agent.py
                                            --agent-config "<config.py>+<checkpoint.pth>"
-Open problems before the first run (see PORTING_PLAN.md):
+Remaining checks before the first run (see PORTING_PLAN.md 14-15):
   * env: carla 0.9.15 has a py3.8 wheel on PyPI; it imports together with the DistillDrive model in
     /workspace/yujung/envs/dd_carla38 (checked 2026-12-03, CPU only). The leaderboard / scenario_runner
     requirements (py-trees 0.8.3, networkx 2.2, ...) are NOT installed there yet.
@@ -153,30 +153,83 @@ class DistillDriveAgent(autonomous_agent.AutonomousAgent):
         self._build_model()
 
     def _build_model(self):
-        sys.path.insert(0, str(REPO))
+        """Same as tools/feasibility/common.py build_model(deploy=True) + apply_precision("repo") on exp/lang-dump,
+        which built E for lang_dump / risk_eval:
+          * with_distillation=False: the teacher (head.distillation_head.*) is only used by the KD loss
+          * strict=False: a layer-reduced config (det6_map4) has no head.<det|map>_head.layers.<i> for the
+            dropped layers; every other unexpected key is an error, and nothing may be missing
+          * fp16: wrap_fp16_model when the config has fp16 (tools/test.py does the same)
+        The config's relative paths (plan anchors data/kmeans/..., _base_) need the DistillDrive root as cwd,
+        so the build runs there and the leaderboard's cwd is restored afterwards."""
+        import copy
+        import re
         from mmcv import Config
-        from mmcv.runner import load_checkpoint
+        from mmcv.runner import wrap_fp16_model
         from mmdet.models import build_detector  # as tools/test.py:22 (mmdet3d is not installed)
         from mmdet.datasets.pipelines import Compose
 
-        cfg = Config.fromfile(self.config_path)
-        if cfg.get("plugin"):
+        sys.path.insert(0, str(REPO))
+        cwd = os.getcwd()
+        os.chdir(REPO)
+        try:
+            cfg = Config.fromfile(self.config_path)
             importlib.import_module("projects.mmdet3d_plugin")
-        self.model = build_detector(cfg.model, train_cfg=cfg.get("train_cfg"), test_cfg=cfg.get("test_cfg"))
-        load_checkpoint(self.model, self.ckpt_path, map_location="cpu", strict=True)
-        self.model.cuda().eval()
-        # test pipeline without file loading and without GT-only steps (no GT exists in closed loop)
-        keep = ("ResizeCropFlipImage", "NormalizeMultiviewImage", "NuScenesSparse4DAdaptor")
-        steps = [dict(p) for p in cfg.test_pipeline if p["type"] in keep]
-        steps.append(dict(type="Collect", keys=["img", "timestamp", "projection_mat", "image_wh", "gt_ego_fut_cmd"],
-                          meta_keys=["T_global", "T_global_inv", "timestamp"]))
-        self.pipeline = Compose(steps)
-        # TODO(first run): check Collect accepts these keys; DistillDrive heads may read 'ego_status' at test
-        #   time (instance_queue.py:174 uses the model's own predicted status, not the input) -> confirm.
+            model_cfg = copy.deepcopy(cfg.model)
+            model_cfg.head.task_config.with_distillation = False
+            model_cfg.train_cfg = None
+            model = build_detector(model_cfg, test_cfg=cfg.get("test_cfg"))
+            sd = torch.load(self.ckpt_path, map_location="cpu")["state_dict"]
+            res = model.load_state_dict(sd, strict=False)
+            assert not res.missing_keys, f"missing keys: {res.missing_keys[:10]}"
+            n_layers = {h: len(getattr(model.head, h).layers) for h in ("det_head", "map_head")}
+
+            def allowed(k):
+                m = re.match(r"head\.(det_head|map_head)\.layers\.(\d+)\.", k)
+                return k.startswith("head.distillation_head.") or (m is not None and int(m.group(2)) >= n_layers[m.group(1)])
+
+            bad = [k for k in res.unexpected_keys if not allowed(k)]
+            assert not bad, f"unexpected keys: {bad[:10]}"
+            if cfg.get("fp16") is not None:
+                wrap_fp16_model(model)
+            self.model = model.cuda().eval()
+            # test pipeline minus file loading and GT-only steps (no GT in closed loop). Keys the model reads at
+            # test time: img, projection_mat, image_wh, timestamp, img_metas{T_global, T_global_inv, timestamp},
+            # gt_ego_fut_cmd (decoder.py:170). ego_status / gt_* / focal are only read by losses or the depth
+            # branch in training (PORTING_PLAN 14).
+            keep = ("ResizeCropFlipImage", "NormalizeMultiviewImage", "NuScenesSparse4DAdaptor")
+            steps = [dict(p) for p in cfg.test_pipeline if p["type"] in keep]
+            steps.append(dict(type="Collect", keys=["img", "timestamp", "projection_mat", "image_wh", "gt_ego_fut_cmd"],
+                              meta_keys=["T_global", "T_global_inv", "timestamp"]))
+            self.pipeline = Compose(steps)
+        finally:
+            os.chdir(cwd)
 
     def _init(self):
-        """Route planner reference lat/lon: same solver as vad_b2d_agent.py:_init (copy when filling in)."""
-        self.lat_ref, self.lon_ref = 42.0, 2.0  # TODO: port the fsolve block of vad_b2d_agent.py:173-194
+        """Reference lat/lon of the route (GPS -> CARLA xy), ported from vad_b2d_agent.py:173-194.
+
+        Solves for (lat_ref, lon_ref) so that gps_to_location() maps the first route point's GNSS reading onto its
+        CARLA world location (self._global_plan = GNSS route, self._global_plan_world_coord = world route, both
+        set by the leaderboard). Falls back to (0, 0) as VAD does if the solver fails."""
+        from scipy.optimize import fsolve
+
+        try:
+            locx = self._global_plan_world_coord[0][0].location.x
+            locy = self._global_plan_world_coord[0][0].location.y
+            lon, lat = self._global_plan[0][0]["lon"], self._global_plan[0][0]["lat"]
+            R = 6378137.0
+
+            def equations(v):
+                x, y = v
+                eq1 = lon * math.cos(x * math.pi / 180) - (locx * x * 180) / (math.pi * R) - math.cos(x * math.pi / 180) * y
+                eq2 = (math.log(math.tan((lat + 90) * math.pi / 360)) * R * math.cos(x * math.pi / 180) + locy
+                       - math.cos(x * math.pi / 180) * R * math.log(math.tan((90 + x) * math.pi / 360)))
+                return [eq1, eq2]
+
+            sol = fsolve(equations, [0, 0])
+            self.lat_ref, self.lon_ref = float(sol[0]), float(sol[1])
+        except Exception as e:  # noqa: BLE001  (same as VAD: log and continue)
+            print(e, flush=True)
+            self.lat_ref, self.lon_ref = 0.0, 0.0
         RoutePlanner = _load_route_planner_class()
         self._route_planner = RoutePlanner(4.0, 50.0, lat_ref=self.lat_ref, lon_ref=self.lon_ref)
         self._route_planner.set_route(self._global_plan, True)
