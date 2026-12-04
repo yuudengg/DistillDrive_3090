@@ -182,6 +182,37 @@ def describe_map(map_context) -> str:
     return "; ".join(parts) or "none"
 
 
+def map_context_from_raw(raw, command=None):
+    """Raw HD-map distances of one sample (map_info_{split}.json of 05_map_extract_val.py: current ego pose + map only)
+    -> the 'map_context' for the input, cleaned WITHOUT the GT future, so training, evaluation and the driving model
+    can build the same 'Map ahead' line.
+
+    The labels' own map_context was cleaned with the GT future (TURN_STOP dropped when the GT action is straight /
+    lane change, STOP signs dropped when the GT future passes them fast): that leaks the answer a little.
+    Here only the route command is used: command straight -> TURN_STOP (turn-only stop line) is not ego's, drop it.
+    The STOP-sign rule needs the future motion, so it is not applied.
+    raw None (sample not in the map file) -> None ('unknown'); {} -> {} ('none').
+    """
+    if raw is None:
+        return None
+    mc = dict(raw)
+    if mc.get("stop_line_type") == "TURN_STOP" and command_index(command) == 2:
+        mc.pop("stop_line_dist", None)
+        mc.pop("stop_line_type", None)
+    return mc
+
+
+def load_map_info(paths) -> dict:
+    """map_info_{split}.json file(s) (token -> raw distances) -> one dict."""
+    import json
+
+    out = {}
+    for p in [paths] if isinstance(paths, str) else paths:
+        with open(p, "r", encoding="utf-8") as f:
+            out.update(json.load(f))
+    return out
+
+
 def describe_scene(xy: Sequence = (), labels: Sequence = (), conf: Optional[Sequence] = None, topn: int = 8,
                    speed: Optional[float] = None, command=None, traj: Optional[Sequence] = None,
                    map_context=None, with_map: bool = True) -> str:

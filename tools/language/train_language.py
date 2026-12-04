@@ -74,6 +74,9 @@ def main():
     ap.add_argument("--pkl", nargs="+", default=None, help="nuScenes info pkl(s) (text route, instead of --packets)")
     ap.add_argument("--no-map", action="store_true",
                     help="text route without the 'Map ahead' line (input before 2026-12-03 evening, ablation)")
+    ap.add_argument("--map-info", nargs="+", default=None,
+                    help="map_info_{split}.json (05_map_extract_val.py, raw HD-map distances by token): 'Map ahead' "
+                         "from these with the command rule instead of the labels' GT-cleaned map_context")
     ap.add_argument("--val-labels", default=None)
     ap.add_argument("--val-packets", default=None)
     ap.add_argument("--val-pkl", nargs="+", default=None)
@@ -104,6 +107,8 @@ def main():
     args = ap.parse_args()
     if bool(args.packets) == bool(args.pkl):
         ap.error("give exactly one of --packets (embedding route) or --pkl (text route)")
+    if args.map_info and (args.no_map or not args.pkl):
+        ap.error("--map-info fills the 'Map ahead' line of the text route: use it with --pkl and without --no-map")
     if args.pkl and args.stage != 2:
         ap.error("the text route has no projector: train LoRA with --stage 2")
 
@@ -115,9 +120,12 @@ def main():
     ds_mod = import_module(lang.__name__ + ".dataset")
     device = torch.device("cuda" if torch.cuda.is_available() and not args.tiny else "cpu")
 
+    map_info = lang.load_map_info(args.map_info) if args.map_info else None
+
     def make_ds(labels, packets, pkl):
         if pkl:
-            return lang.ReasonTextDataset(labels, pkl, max_samples=args.max_samples, with_map=not args.no_map)
+            return lang.ReasonTextDataset(labels, pkl, max_samples=args.max_samples, with_map=not args.no_map,
+                                          map_info=map_info)
         return lang.ReasonPacketDataset(labels, packets, meta_source=args.meta_source, with_objects=args.with_objects,
                                         lang=args.lang, max_samples=args.max_samples)
 

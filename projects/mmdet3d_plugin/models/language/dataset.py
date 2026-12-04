@@ -6,7 +6,7 @@ import torch
 from torch.utils.data import Dataset
 
 from .packet import load_packet
-from .prompt import describe_objects, scene_text_from_edump, scene_text_from_info, validate_reason
+from .prompt import describe_objects, map_context_from_raw, scene_text_from_edump, scene_text_from_info, validate_reason
 
 
 class ReasonPacketDataset(Dataset):
@@ -84,7 +84,9 @@ class ReasonTextDataset(Dataset):
     """
 
     def __init__(self, label_file: str, info_pkl: str, validate: bool = True, max_samples: int = None, object_topn: int = 8,
-                 with_path: bool = False, with_map: bool = True):
+                 with_path: bool = False, with_map: bool = True, map_info: dict = None):
+        # map_info: raw HD-map distances by token (load_map_info). Given -> 'Map ahead' comes from it with the
+        # command rule (map_context_from_raw) instead of the label's GT-cleaned map_context.
         import pickle
 
         by_token = {}
@@ -94,6 +96,7 @@ class ReasonTextDataset(Dataset):
             infos = data["infos"] if isinstance(data, dict) else data
             by_token.update({info["token"]: info for info in infos})
         rows, texts, n_missing, n_bad, n_no_speed, n_no_map = [], {}, 0, 0, 0, 0
+        use_raw = with_map and map_info is not None
         with open(label_file, "r", encoding="utf-8") as f:
             for line in f:
                 row = json.loads(line)
@@ -107,11 +110,17 @@ class ReasonTextDataset(Dataset):
                 speed = row.get("current_speed")
                 if info.get("ego_status") is None and speed is None:
                     n_no_speed += 1
-                if with_map and "map_context" not in row:
-                    n_no_map += 1
+                if use_raw:
+                    raw = map_info.get(row["sample_token"])
+                    n_no_map += raw is None
+                    cmd = info["gt_ego_fut_cmd"] if info.get("gt_ego_fut_cmd") is not None else row.get("command")
+                    mc = map_context_from_raw(raw, cmd)
+                else:
+                    n_no_map += with_map and "map_context" not in row
+                    mc = row.get("map_context")
                 texts[row["sample_token"]] = scene_text_from_info(
                     info, speed=speed, command=row.get("command"), topn=object_topn, with_path=with_path,
-                    map_context=row.get("map_context"), with_map=with_map)
+                    map_context=mc, with_map=with_map)
                 rows.append(row)
         if max_samples:
             rows = rows[:max_samples]
@@ -119,8 +128,10 @@ class ReasonTextDataset(Dataset):
         self.stats = dict(kept=len(rows), missing_info=n_missing, invalid_reason=n_bad)
         if n_no_speed:  # labels made before current_speed was carried over: rerun prepare_reason_labels.py
             self.stats["no_speed"] = n_no_speed
-        if n_no_map:  # labels made before map_context was carried over: rerun prepare_reason_labels.py
+        if n_no_map:  # label rows without map_context (rerun prepare_reason_labels.py) / tokens not in map_info
             self.stats["no_map_context"] = n_no_map
+        if use_raw:
+            self.stats["map_source"] = "map_info"
 
     def __len__(self):
         return len(self.rows)
@@ -168,11 +179,13 @@ class EdumpTextDataset(Dataset):
 
     def __init__(self, label_file: str, dump_dir: str, plan: str = "B", split: str = None, validate: bool = True,
                  max_samples: int = None, object_topn: int = 8, with_path: bool = False, meta_head=None,
-                 with_map: bool = True):
+                 with_map: bool = True, map_info: dict = None):
+        # map_info: as in ReasonTextDataset, looked up by the frame's sample_token (same ego pose), with E's command
         frames = load_edump(dump_dir, split)
         if not frames:
             raise FileNotFoundError(f"no E dump frames (*.pkl) under {dump_dir}")
-        rows, texts, rule, n_missing, n_bad = [], {}, {}, 0, 0
+        rows, texts, rule, n_missing, n_bad, n_no_map = [], {}, {}, 0, 0, 0
+        use_raw = with_map and map_info is not None
         with open(label_file, "r", encoding="utf-8") as f:
             for line in f:
                 row = json.loads(line)
@@ -183,8 +196,14 @@ class EdumpTextDataset(Dataset):
                 if validate and not validate_reason(row["reason"]):
                     n_bad += 1
                     continue
+                if use_raw:
+                    raw = map_info.get(row["sample_token"])
+                    n_no_map += raw is None
+                    mc = map_context_from_raw(raw, rec["cmd"])
+                else:
+                    mc = row.get("map_context")
                 texts[row["sample_token"]] = scene_text_from_edump(rec, topn=object_topn, plan=plan, with_path=with_path,
-                                                                   map_context=row.get("map_context"), with_map=with_map)
+                                                                   map_context=mc, with_map=with_map)
                 if meta_head is not None:
                     import numpy as np
 
@@ -196,6 +215,8 @@ class EdumpTextDataset(Dataset):
             rows = rows[:max_samples]
         self.rows, self.texts, self.rule = rows, texts, rule
         self.stats = dict(kept=len(rows), missing_frame=n_missing, invalid_reason=n_bad, frames=len(frames), plan=plan)
+        if use_raw:
+            self.stats.update(map_source="map_info", no_map_context=n_no_map)
 
     def __len__(self):
         return len(self.rows)

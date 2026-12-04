@@ -67,6 +67,9 @@ def main():
     ap.add_argument("--pkl", nargs="+", default=None, help="nuScenes info pkl(s) (text route; meta acc is then trivially 1.0)")
     ap.add_argument("--no-map", action="store_true",
                     help="text route without the 'Map ahead' line (input before 2026-12-03 evening, ablation)")
+    ap.add_argument("--map-info", nargs="+", default=None,
+                    help="map_info_{split}.json (05_map_extract_val.py, raw HD-map distances by token): 'Map ahead' "
+                         "from these with the command rule instead of the labels' GT-cleaned map_context")
     ap.add_argument("--out", required=True)
     ap.add_argument("--meta-source", choices=["gt", "pred"], default="pred")
     ap.add_argument("--with-objects", action="store_true")
@@ -102,14 +105,18 @@ def main():
     if sum(map(bool, (args.packets, args.pkl, args.edump))) != 1:
         ap.error("give exactly one of --packets (embedding route), --pkl (text route) or --edump (text route on E)")
 
+    if args.map_info and (args.no_map or args.packets):
+        ap.error("--map-info fills the 'Map ahead' line of the text routes: use it with --pkl / --edump, without --no-map")
+
     lang = load_language_package()
     from importlib import import_module
 
     ds_mod = import_module(lang.__name__ + ".dataset")
+    map_info = lang.load_map_info(args.map_info) if args.map_info else None
     split_meta = import_module(lang.__name__ + ".prompt").split_meta_action  # 12-class -> (lateral, longitudinal)
     if args.pkl:
         ds = lang.ReasonTextDataset(args.labels, args.pkl, validate=False, max_samples=args.max_samples,
-                                    with_map=not args.no_map)
+                                    with_map=not args.no_map, map_info=map_info)
     elif args.edump:
         from _compat import load_meta_action_module
 
@@ -117,7 +124,7 @@ def main():
             acc_ratio=args.meta_acc_ratio, dec_ratio=args.meta_dec_ratio, num_speed_steps=args.meta_speed_steps)
         ds = lang.EdumpTextDataset(args.labels, args.edump, plan=args.edump_plan, split=args.edump_split,
                                    validate=False, max_samples=args.max_samples, meta_head=rule_head,
-                                   with_map=not args.no_map)
+                                   with_map=not args.no_map, map_info=map_info)
     else:
         ds = lang.ReasonPacketDataset(
             args.labels, args.packets, meta_source=args.meta_source, with_objects=args.with_objects, lang=args.lang,
@@ -232,6 +239,8 @@ def main():
                    unknown_false_rate=mean(unk_false))
     if args.edump:
         summary.update(edump=args.edump, edump_plan=args.edump_plan, edump_missing_frame=ds.stats["missing_frame"])
+    if map_info is not None:
+        summary.update(map_source="map_info", map_info_missing=ds.stats.get("no_map_context", 0))
     if args.rule_packets or args.edump:
         summary.update(rule_n=len(rule_acc), rule_missing_packet=n_no_rule,
                        rule_meta_acc_12=mean(rule_acc), lm_meta_acc_12_same=mean(lm_same),

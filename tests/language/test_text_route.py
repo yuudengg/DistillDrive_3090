@@ -73,6 +73,32 @@ def test_scene_text_from_info_and_packet():
     assert lang.scene_text_from_packet(old_pkt).startswith("Ego: speed unknown, command unknown")
 
 
+def test_map_context_from_raw_command_rule(text_data, tmp_path):
+    turn = {"stop_line_dist": 4.2, "stop_line_type": "TURN_STOP", "intersection_dist": 9.0}
+    # straight command: the turn-only stop line is not ego's -> dropped (no GT future needed)
+    assert lang.map_context_from_raw(turn, np.eye(3)[2]) == {"intersection_dist": 9.0}
+    assert lang.map_context_from_raw(turn, "go straight") == {"intersection_dist": 9.0}
+    # turning (or unknown command) keeps it; STOP signs are always kept (their label rule needs the future)
+    assert lang.map_context_from_raw(turn, 1) == turn and lang.map_context_from_raw(turn, None) == turn
+    stop = {"stop_line_dist": 2.5, "stop_line_type": "STOP_SIGN"}
+    assert lang.map_context_from_raw(stop, 2) == stop
+    assert lang.map_context_from_raw(None, 2) is None and lang.map_context_from_raw({}, 2) == {}
+    assert turn["stop_line_type"] == "TURN_STOP"  # input not changed in place
+
+    # dataset: map_info replaces the label's (GT-cleaned) map_context; tok1's label has {} but the raw map has a sign
+    raw = {"tok0": turn, "tok1": stop, "tok2": dict(turn)}  # tok3 not in the map file -> 'unknown'
+    (tmp_path / "map_info_val.json").write_text(json.dumps(raw))
+    mi = lang.load_map_info([str(tmp_path / "map_info_val.json")])
+    ds = lang.ReasonTextDataset(str(text_data / "labels.jsonl"), str(text_data / "infos.pkl"), map_info=mi)
+    assert ds.stats["map_source"] == "map_info" and ds.stats["no_map_context"] == 1
+    assert "Map ahead: intersection 9m; stop line 4m (turn stop)\n" in ds.texts["tok0"]  # pkl command: turn right
+    assert "Map ahead: stop line 2m (stop sign)\n" in ds.texts["tok1"]
+    assert "Map ahead: intersection 9m\n" in ds.texts["tok2"]  # pkl command straight -> TURN_STOP dropped
+    assert "Map ahead: unknown\n" in ds.texts["tok3"]
+    # without map_info nothing changes (label map_context)
+    assert "Map ahead: none" in lang.ReasonTextDataset(str(text_data / "labels.jsonl"), str(text_data / "infos.pkl")).texts["tok1"]
+
+
 def test_text_head_learns_and_module_builds_text_from_packets(text_data):
     ds = lang.ReasonTextDataset(str(text_data / "labels.jsonl"), str(text_data / "infos.pkl"))
     assert ds.stats == dict(kept=4, missing_info=0, invalid_reason=0)
@@ -115,6 +141,13 @@ def test_train_script_text_route(text_data, tmp_path):
     assert r.returncode != 0 and "--stage 2" in r.stderr
     r = subprocess.run(base + ["--stage", "2", "--out", str(tmp_path / "ck")], **run)
     assert r.returncode == 0, r.stderr
+    (tmp_path / "mi.json").write_text(json.dumps({"tok0": {"intersection_dist": 3.0}}))
+    r = subprocess.run(base + ["--stage", "2", "--map-info", str(tmp_path / "mi.json"), "--out", str(tmp_path / "ckm")], **run)
+    assert r.returncode == 0, r.stderr
+    assert "'map_source': 'map_info'" in r.stdout
+    r = subprocess.run(base + ["--stage", "2", "--map-info", str(tmp_path / "mi.json"), "--no-map",
+                               "--out", str(tmp_path / "x")], **run)
+    assert r.returncode != 0 and "--map-info" in r.stderr
     ck = tmp_path / "ck" / "last"
     assert json.loads((ck / "language_head.json").read_text())["input_mode"] == "text"
     assert (ck / "lora.pt").exists() and not (ck / "projector.pt").exists()
@@ -166,3 +199,20 @@ def test_train_script_text_route(text_data, tmp_path):
     assert summ["lm_rule_disagree_lm_right"] + summ["lm_rule_disagree_rule_right"] <= summ["lm_rule_disagree_n"]
     r = subprocess.run(ev + ["--edump", str(dump)], **run)
     assert r.returncode != 0 and "--edump" in r.stderr
+    # --map-info on the E dump route: looked up by sample_token, E's command decides TURN_STOP
+    (tmp_path / "map_info_val.json").write_text(json.dumps(
+        {"tok1": {"stop_line_dist": 2.5, "stop_line_type": "STOP_SIGN"},
+         "tok2": {"stop_line_dist": 4.2, "stop_line_type": "TURN_STOP"}}))
+    mi = lang.load_map_info(str(tmp_path / "map_info_val.json"))
+    ds = lang.EdumpTextDataset(str(text_data / "labels.jsonl"), str(dump), split="val", map_info=mi)
+    assert ds.stats["map_source"] == "map_info" and ds.stats["no_map_context"] == 1  # tok0 not in the file
+    assert "Map ahead: stop line 2m (stop sign)" in ds[1]["text"] and "Map ahead: none" in ds[2]["text"]  # cmd 2
+    assert "Map ahead: unknown" in ds[0]["text"]
+    r = subprocess.run(evd + ["--edump", str(dump), "--map-info", str(tmp_path / "map_info_val.json"),
+                              "--out", str(tmp_path / "edm.jsonl")], **run)
+    assert r.returncode == 0, r.stderr
+    summ = json.loads((tmp_path / "edm.jsonl.summary.json").read_text())
+    assert summ["map_source"] == "map_info" and summ["map_info_missing"] == 1
+    r = subprocess.run(evd + ["--edump", str(dump), "--map-info", str(tmp_path / "map_info_val.json"), "--no-map",
+                              "--out", str(tmp_path / "x.jsonl")], **run)
+    assert r.returncode != 0 and "--map-info" in r.stderr
