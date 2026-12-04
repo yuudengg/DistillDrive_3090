@@ -160,5 +160,9 @@ def test_train_script_text_route(text_data, tmp_path):
     assert r.returncode == 0, r.stderr
     summ = json.loads((tmp_path / "ed.jsonl.summary.json").read_text())
     assert summ["n"] == 3 and summ["rule_n"] == 3 and summ["edump_plan"] == "B" and summ["edump_missing_frame"] == 1
+    assert 0.0 <= summ["rule_meta_acc_lateral"] <= 1.0 and 0.0 <= summ["lm_meta_acc_longitudinal"] <= 1.0
+    dis = summ["lm_rule_disagree_by_lm_action"]
+    assert summ["lm_rule_disagree_n"] == sum(v["n"] for v in dis.values()) <= 3
+    assert summ["lm_rule_disagree_lm_right"] + summ["lm_rule_disagree_rule_right"] <= summ["lm_rule_disagree_n"]
     r = subprocess.run(ev + ["--edump", str(dump)], **run)
     assert r.returncode != 0 and "--edump" in r.stderr

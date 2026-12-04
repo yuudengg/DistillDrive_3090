@@ -106,6 +106,7 @@ def main():
     from importlib import import_module
 
     ds_mod = import_module(lang.__name__ + ".dataset")
+    split_meta = import_module(lang.__name__ + ".prompt").split_meta_action  # 12-class -> (lateral, longitudinal)
     if args.pkl:
         ds = lang.ReasonTextDataset(args.labels, args.pkl, validate=False, max_samples=args.max_samples,
                                     with_map=not args.no_map)
@@ -143,6 +144,14 @@ def main():
     cons_gt, per_class, pred_hist, gt_hist = [], defaultdict(list), Counter(), Counter()
     unk_hit, unk_false = [], []  # label unknown -> generated unknown? / label known -> generated unknown?
     rule_acc, lm_same, rule_cls, lm_cls, n_no_rule = [], [], defaultdict(list), defaultdict(list), 0
+    lm_lat, lm_lon, rule_lat, rule_lon = [], [], [], []  # lateral (left/straight/right) and speed parts apart
+    disagree = defaultdict(lambda: [0, 0, 0])  # LM action -> [n where LM != rule, LM right, rule right]
+
+    def parts_ok(pred, gt):
+        if pred is None:
+            return 0.0, 0.0
+        (pl, po), (gl, go) = split_meta(pred), split_meta(gt)
+        return float(pl == gl), float(po == go)
     for batch in loader:
         preds = head.generate(ds_mod.move_batch(batch, device), max_new_tokens=args.max_new_tokens)
         for i, text in enumerate(preds):
@@ -155,6 +164,9 @@ def main():
                 text = res.reason or ""
                 parse_fail.append(float(lm_meta is None))
                 lm_acc.append(float(lm_meta == gt))
+                la, lo = parts_ok(lm_meta, gt)
+                lm_lat.append(la)
+                lm_lon.append(lo)
                 per_class[gt].append(float(lm_meta == gt))
                 pred_hist[lang.action_tag(lm_meta) if lm_meta is not None else "parse_fail"] += 1
                 gt_hist[lang.action_tag(gt)] += 1
@@ -162,8 +174,20 @@ def main():
             label_unknown, gen_unknown = lang.is_unknown_reason(batch["reason"][i]), lang.is_unknown_reason(text)
             (unk_hit if label_unknown else unk_false).append(float(gen_unknown))
             rule_meta = None
+
+            def note_rule(rule_meta, lm_meta=lm_meta, gt=gt):
+                ra, ro = parts_ok(rule_meta, gt)
+                rule_lat.append(ra)
+                rule_lon.append(ro)
+                if lm_meta != rule_meta:
+                    d = disagree[lang.action_tag(lm_meta) if lm_meta is not None else "parse_fail"]
+                    d[0] += 1
+                    d[1] += int(lm_meta == gt)
+                    d[2] += int(rule_meta == gt)
+
             if args.edump:
                 rule_meta = ds.rule[batch["sample_token"][i]]
+                note_rule(rule_meta)
                 rule_acc.append(float(rule_meta == gt))
                 lm_same.append(float(lm_meta == gt))
                 rule_cls[gt].append(float(rule_meta == gt))
@@ -172,6 +196,7 @@ def main():
                 pkt_path = Path(args.rule_packets) / f"{batch['sample_token'][i]}.pt"
                 if pkt_path.exists():
                     rule_meta = int(lang.load_packet(str(pkt_path))["meta_action"])
+                    note_rule(rule_meta)
                     rule_acc.append(float(rule_meta == gt))
                     lm_same.append(float(lm_meta == gt))
                     rule_cls[gt].append(float(rule_meta == gt))
@@ -200,6 +225,7 @@ def main():
     if args.predict_action:
         summary.update(lm_meta_acc_12=mean(lm_acc), lm_meta_macro_acc=mean([mean(v) for v in per_class.values()]),
                        parse_fail_rate=mean(parse_fail),
+                       lm_meta_acc_lateral=mean(lm_lat), lm_meta_acc_longitudinal=mean(lm_lon),
                        lm_meta_per_class={lang.action_tag(k): round(mean(v), 4) for k, v in sorted(per_class.items())},
                        lm_meta_pred_hist=dict(pred_hist.most_common()), gt_hist=dict(gt_hist.most_common()))
     summary.update(unknown_label_n=len(unk_hit), unknown_recall=mean(unk_hit) if unk_hit else None,
@@ -210,7 +236,16 @@ def main():
         summary.update(rule_n=len(rule_acc), rule_missing_packet=n_no_rule,
                        rule_meta_acc_12=mean(rule_acc), lm_meta_acc_12_same=mean(lm_same),
                        rule_meta_macro_acc=mean([mean(v) for v in rule_cls.values()]),
-                       lm_meta_macro_acc_same=mean([mean(v) for v in lm_cls.values()]))
+                       lm_meta_macro_acc_same=mean([mean(v) for v in lm_cls.values()]),
+                       rule_meta_acc_lateral=mean(rule_lat), rule_meta_acc_longitudinal=mean(rule_lon))
+        if args.predict_action:
+            # where the LM and the rule pick different actions, who is right, by the action the LM picked
+            # (the LM's own pick is what a runtime gate could look at; the GT class is not known at runtime)
+            n_dis = sum(v[0] for v in disagree.values())
+            summary.update(lm_rule_disagree_n=n_dis, lm_rule_disagree_lm_right=sum(v[1] for v in disagree.values()),
+                           lm_rule_disagree_rule_right=sum(v[2] for v in disagree.values()),
+                           lm_rule_disagree_by_lm_action={k: dict(n=v[0], lm_right=v[1], rule_right=v[2])
+                                                          for k, v in sorted(disagree.items(), key=lambda x: -x[1][0])})
     print(json.dumps(summary, indent=2))
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     with open(args.out, "w", encoding="utf-8") as f:
