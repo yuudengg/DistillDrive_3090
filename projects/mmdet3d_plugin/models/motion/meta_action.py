@@ -97,3 +97,37 @@ class MetaActionHead(BaseModule):
         lateral = meta_action // len(LONGITUDINAL_NAMES)
         longitudinal = meta_action % len(LONGITUDINAL_NAMES)
         return f"{LONGITUDINAL_NAMES[longitudinal]}+{LATERAL_NAMES[lateral]}"
+
+
+FEEDBACK_ACTION_SOURCES = ("lm", "rule", "gt")
+
+
+@torch.no_grad()
+def gt_meta_action(meta_head, gt_ego_fut_trajs, gt_ego_fut_masks=None):
+    """Meta-action of the GT future trajectory (feedback upper-bound experiment, action_source="gt").
+
+    Uses the same MetaActionHead (same thresholds) as the 1st-pass rule action, so "gt" vs "rule"
+    differs only in where the trajectory comes from. GT future = future information: experiment only.
+
+    Args:
+        meta_head: MetaActionHead
+        gt_ego_fut_trajs: [B, T, 2] per-step offsets (metas["gt_ego_fut_trajs"]), tensor or list of [T, 2]
+        gt_ego_fut_masks: [B, T] (1 = valid step), optional
+    Returns:
+        meta_action [B] long, valid [B] bool. A frame whose future is cut short (any mask 0) is not valid:
+        the missing steps are 0 offsets and would read as "stop".
+    """
+    trajs = gt_ego_fut_trajs
+    if not torch.is_tensor(trajs):
+        trajs = torch.stack([torch.as_tensor(t) for t in trajs])
+    trajs = trajs.float()
+    bs, ts = trajs.shape[:2]
+    meta = meta_head(trajs.reshape(bs, 1, 1, ts, 2))["meta_action"][:, 0, 0].long()  # [B]
+    if gt_ego_fut_masks is None:
+        valid = torch.ones(bs, dtype=torch.bool, device=trajs.device)
+    else:
+        masks = gt_ego_fut_masks
+        if not torch.is_tensor(masks):
+            masks = torch.stack([torch.as_tensor(m) for m in masks])
+        valid = (masks.reshape(bs, -1) > 0).all(dim=-1).to(trajs.device)
+    return meta, valid

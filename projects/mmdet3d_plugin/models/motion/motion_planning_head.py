@@ -32,6 +32,7 @@ from ..instance_bank import topk
 from ..language import build_language_module
 from ..language.packet import split_packet
 from .safety_check import check_rollback_cfg
+from .meta_action import FEEDBACK_ACTION_SOURCES, gt_meta_action
 
 
 @HEADS.register_module()
@@ -131,17 +132,28 @@ class MotionPlanningHead(BaseModule):
         # 롤백(B, safety_check.py): 켜면 1차 결과도 decoder로 넘겨서 1차+2차 후보를 같이 충돌 검사
         self.counterfactual_check = lang_cfg.get("counterfactual_check", False)
         self.rollback_mode = lang_cfg.get("rollback_mode", "pool")  # "pool" / "collision"
+        # 되먹임에 넣을 행동의 출처 (상한 실험용):
+        #   "lm"   = 언어 모델이 낸 행동 (기본, 원래 경로)
+        #   "rule" = 1차 궤적에서 규칙으로 뽑은 행동 (패킷의 meta_action, E 규칙). LM을 만들지 않음
+        #   "gt"   = GT 미래 궤적의 행동 (같은 규칙·문턱). 미래 정보라 실험 전용. 미래가 잘린 샘플은 1차 유지
+        self.action_source = lang_cfg.get("action_source", "lm")
+        assert self.action_source in FEEDBACK_ACTION_SOURCES, (
+            f"language_module.action_source={self.action_source!r}, expected one of {FEEDBACK_ACTION_SOURCES}"
+        )
         check_rollback_cfg(lang_cfg)  # 롤백(B): 설정 값 오타·조합 실수를 만들 때 바로 확인 (학습 전에 멈춤)
         # 켜져 있을 때만 만든다 (off면 언어 모델(1.8B)도 안 불러옴)
         self.adaln = None
         self.language_model = None
         if self.use_feedback:
             self.adaln = build(lang_cfg.get("adaln", None), PLUGIN_LAYERS)  # B: forward(meta_idx)->(g,b,a)
+            assert self.adaln is not None, "language_module.enabled=True 인데 adaln 설정이 없습니다"
             # C: infer_batch([scene_input])->[(meta_idx, sentence)], C의 factory로 생성 (type: mock / hf / LanguageModule)
-            self.language_model = build_language_module(lang_cfg.get("language_model", None))
-            assert (self.adaln is not None and self.language_model is not None), (
-                "language_module.enabled=True 인데 adaln/language_model 설정이 없습니다"
-            )
+            # rule / gt 는 언어 모델을 쓰지 않으므로 만들지 않는다 (1.8B를 불러오지 않음)
+            if self.action_source == "lm":
+                self.language_model = build_language_module(lang_cfg.get("language_model", None))
+                assert self.language_model is not None, (
+                    "language_module.enabled=True, action_source='lm' 인데 language_model 설정이 없습니다"
+                )
         # C: 언어모듈 입력(scene_input)을 만드는 패킷 빌더. 되먹임을 켜면 필수, 트리거가 걸린 때만 계산.
         # lang_packet_dump: forward 끝 패킷을 planning_output에 저장 (덤프용, attach_packet_dumper가 켬)
         # lang_packet_refine_idx: 그 덤프 패킷에 쓸 refine 출력 (-1 = 마지막)
@@ -452,6 +464,7 @@ class MotionPlanningHead(BaseModule):
         planning_feature = []
         planning_memory_feature = []
         planning_rollback = None
+        feedback_use, feedback_meta = None, None  # 되먹임 2차 패스 기록 (아래 refine에서 채움)
         for i, op in enumerate(self.operation_order):
             if self.layers[i] is None:
                 if op == "distribution":
@@ -521,11 +534,12 @@ class MotionPlanningHead(BaseModule):
                 if self.use_feedback:
                     use = self._trigger(plan_cls)  # [B] 불확실한 샘플
                     if use.any():
-                        packet = self._lang_packet(
-                            instance_feature, num_anchor, det_confidence, det_anchors, det_classification,
+                        meta_idx, use = self._feedback_action(
+                            use, instance_feature, num_anchor, det_confidence, det_anchors, det_classification,
                             map_instance_feature_selected, plan_query, plan_reg, plan_cls, metas,
                         )
-                        meta_idx, use = self._query_language(packet, use)
+                    # 2차 패스를 탄 샘플 기록 (평가 pkl의 feedback_used, 학습 로그용). 마지막 refine 것이 남는다
+                    feedback_use, feedback_meta = use, meta_idx if use.any() else None
                     if use.any():
                         cond = self.adaln(meta_idx)  # [B] -> (g, b, a) 각 [B, 1, D]
                         if self.counterfactual_check:
@@ -607,6 +621,13 @@ class MotionPlanningHead(BaseModule):
         # 롤백(B): 2차를 쓴 샘플이 있을 때만 넣음 -> 없으면 decoder는 원래 그대로
         if self.use_feedback and planning_rollback is not None:
             planning_output["rollback"] = planning_rollback
+        # 되먹임: 샘플별 2차 패스 여부 [B] bool, 넣은 행동 [B] long (2차 안 탄 샘플은 -1)
+        if self.use_feedback and feedback_use is not None:
+            planning_output["feedback_use"] = feedback_use
+            meta = torch.full_like(feedback_use, -1, dtype=torch.long)
+            if feedback_meta is not None:
+                meta = torch.where(feedback_use, feedback_meta, meta)
+            planning_output["feedback_meta"] = meta
 
         return motion_output, planning_output
 
@@ -616,6 +637,25 @@ class MotionPlanningHead(BaseModule):
         with torch.no_grad():
             conf = plan_cls.sigmoid().flatten(1)
             return conf.max(dim=1).values < self.trigger_threshold
+
+    def _feedback_action(self, use, instance_feature, num_anchor, det_confidence, det_anchors,
+                         det_classification, map_feat, plan_query, plan_reg, plan_cls, metas):
+        """트리거된 샘플에 넣을 행동 (action_source에 따라).
+        Returns: meta_idx [B] long, use [B] bool (행동을 못 정한 샘플은 False -> 1차 유지)"""
+        if self.action_source == "gt":
+            meta_idx, valid = gt_meta_action(
+                self.lang_packet_builder.meta_head,
+                metas["gt_ego_fut_trajs"],
+                metas.get("gt_ego_fut_masks"),
+            )
+            return meta_idx.to(use.device), use & valid.to(use.device)
+        packet = self._lang_packet(
+            instance_feature, num_anchor, det_confidence, det_anchors, det_classification,
+            map_feat, plan_query, plan_reg, plan_cls, metas,
+        )
+        if self.action_source == "rule":
+            return packet["meta_action"].to(use.device).long(), use
+        return self._query_language(packet, use)
 
     def _query_language(self, packet, use):
         """트리거된 샘플만 언어 모델에 묻는다 (infer_batch).

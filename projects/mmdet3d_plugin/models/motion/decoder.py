@@ -149,6 +149,9 @@ class HierarchicalPlanningDecoder(object):
         anchor_queue = planning_output["anchor_queue"]
         anchor_queue = torch.stack(anchor_queue, dim=2)
         period = planning_output["period"]
+        # feedback: which samples took the 2nd pass and the action fed to adaLN (-1 = 1st pass kept)
+        fb_use = planning_output.get("feedback_use")
+        fb_meta = planning_output.get("feedback_meta")
         output = []
         for i, (cls, pred) in enumerate(zip(classification, prediction)):
             result = {
@@ -158,6 +161,9 @@ class HierarchicalPlanningDecoder(object):
                 "ego_period": period[i].cpu(),
                 "ego_anchor_queue": decode_box(anchor_queue[i]).cpu(),
             }
+            if fb_use is not None:
+                result["feedback_used"] = bool(fb_use[i])
+                result["feedback_meta"] = int(fb_meta[i])
             if record is not None:
                 # rollback: 1st pass trajectory chosen. second_pass / second_collided / first_collided:
                 # why (see safety_check.choose), e.g. rollback + second_collided + not first_collided = for safety
