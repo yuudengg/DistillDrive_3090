@@ -14,5 +14,6 @@ runner = dict(type="IterBasedRunner", max_iters=7032 * 3)
 checkpoint_config = dict(interval=7032)
 evaluation = dict(interval=7032 * 3 + 1, eval_mode=dict(with_tracking=False))  # base가 evaluation 안에 eval_mode를 복사해 둬서 여기서도 끔
 eval_mode = dict(with_tracking=False)
-# 되먹임이 한 샘플도 안 걸린 배치에서는 adaln 파라미터에 grad가 없어 DDP가 멈춤 → 찾아서 건너뛰게 함 (수치 영향 없음)
-find_unused_parameters = True
+# 되먹임이 한 샘플도 안 걸린 배치에서는 adaln 파라미터에 grad가 없어 DDP가 멈춤.
+# find_unused_parameters는 backbone with_cp와 충돌 → 0을 곱한 항으로 손실에 묶음 (수치 영향 없음, mmdet_train.py)
+ddp_zero_loss_params = ["motion_plan_head.adaln"]

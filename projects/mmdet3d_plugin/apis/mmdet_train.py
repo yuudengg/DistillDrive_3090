@@ -90,6 +90,23 @@ def custom_train_detector(
         for ds in dataset
     ]
 
+    # 조건부로만 쓰이는 파라미터(예: 되먹임 adaln)를 0을 곱한 항으로 손실에 묶어
+    # 매 iter grad가 생기게 함. find_unused_parameters는 with_cp(reentrant checkpoint)와 충돌함.
+    anchor_keys = cfg.get("ddp_zero_loss_params", None)
+    if anchor_keys:
+        anchors = [p for n, p in model.named_parameters()
+                   if p.requires_grad and any(k in n for k in anchor_keys)]
+        assert anchors, f"no parameter matches {anchor_keys}"
+        logger.info(f"ddp_zero_loss_params {anchor_keys}: {len(anchors)} tensors")
+        _orig_forward_train = model.forward_train
+
+        def _forward_train_with_anchor(*args, **kwargs):
+            losses = _orig_forward_train(*args, **kwargs)
+            losses["loss_ddp_anchor"] = sum(p.sum() for p in anchors) * 0.0
+            return losses
+
+        model.forward_train = _forward_train_with_anchor
+
     # put model on gpus
     if distributed:
         find_unused_parameters = cfg.get("find_unused_parameters", False)
