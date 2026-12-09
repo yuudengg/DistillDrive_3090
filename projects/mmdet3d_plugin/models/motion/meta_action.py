@@ -1,3 +1,7 @@
+import json
+import os
+
+import numpy as np
 import torch
 
 from mmcv.runner.base_module import BaseModule
@@ -99,7 +103,76 @@ class MetaActionHead(BaseModule):
         return f"{LONGITUDINAL_NAMES[longitudinal]}+{LATERAL_NAMES[lateral]}"
 
 
-FEEDBACK_ACTION_SOURCES = ("lm", "rule", "gt")
+FEEDBACK_ACTION_SOURCES = ("lm", "rule", "gt", "mix")
+
+# ============ action_source="mix" (training only; A' experiment) ============
+# Per triggered sample, draw which action is fed to the 2nd pass:
+#   gt    = GT future action                       (invalid GT future -> rule)
+#   rule  = rule action of the 1st-pass plan
+#   noisy = GT with the speed swapped w.p. MIX_FLIP (same lateral), swap drawn from the LM speed
+#           confusion of the language model's *train* hold-out split (feedback_mix_confusion.json,
+#           made by tools/feasibility/make_mix_confusion.py; never from nuScenes val)
+#                                                  (invalid GT future -> rule)
+#   off   = no 2nd pass for this sample
+MIX_KINDS = ("gt", "rule", "noisy", "off")
+MIX_PROBS = (0.4, 0.3, 0.2, 0.1)
+MIX_FLIP = 0.4  # noisy accuracy ~ 0.6
+MIX_CONFUSION_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "feedback_mix_confusion.json")
+# per-iter counters (also the log_vars keys, prefixed "fbmix_"):
+#   trig = triggered samples, gt/rule/noisy/off = drawn kind, gt2rule = gt/noisy drawn but GT invalid -> rule,
+#   flip = noisy samples whose speed was actually swapped
+MIX_STAT_KEYS = ("trig",) + MIX_KINDS + ("gt2rule", "flip")
+
+
+class FeedbackMixSampler:
+    """Draws the mix kind / noisy swap with its own numpy Generator (does not touch torch / numpy global RNG)."""
+
+    def __init__(self, seed, confusion_file=MIX_CONFUSION_FILE, probs=MIX_PROBS, flip=MIX_FLIP):
+        with open(confusion_file) as f:
+            repl = json.load(f)["repl"]
+        self.cands = {int(k): v["cands"] for k, v in repl.items()}
+        self.cum = {int(k): np.cumsum(v["probs"]) for k, v in repl.items()}
+        self.probs = np.asarray(probs, float)
+        assert abs(self.probs.sum() - 1) < 1e-6
+        self.flip = flip
+        self.seed = seed
+        self.rng = np.random.default_rng(seed)
+
+    def __call__(self, use, gt_idx, gt_valid, rule_idx):
+        """use / gt_valid [B] bool, gt_idx / rule_idx [B] long (any device).
+        Returns meta_idx [B] long, use [B] bool, kind [B] long (-1 = not triggered), stats dict (python ints)."""
+        dev = use.device
+        use_l, gv = use.tolist(), gt_valid.tolist()
+        g, r = gt_idx.tolist(), rule_idx.tolist()
+        bs = len(use_l)
+        # draw for every sample (fixed number of draws per batch -> sequence does not depend on the trigger)
+        kind = self.rng.choice(len(MIX_KINDS), size=bs, p=self.probs)
+        u_flip, u_pick = self.rng.random(bs), self.rng.random(bs)
+        meta, out_use, kinds = [0] * bs, list(use_l), [-1] * bs
+        st = dict.fromkeys(MIX_STAT_KEYS, 0)
+        for b in range(bs):
+            if not use_l[b]:
+                continue
+            k = MIX_KINDS[kind[b]]
+            kinds[b] = int(kind[b])
+            st["trig"] += 1
+            st[k] += 1
+            if k == "off":
+                out_use[b] = False
+            elif k == "rule" or not gv[b]:
+                meta[b] = r[b]
+                st["gt2rule"] += int(k != "rule")
+            elif k == "gt":
+                meta[b] = g[b]
+            else:  # noisy
+                m = g[b]
+                if u_flip[b] < self.flip:
+                    c = self.cands[m]
+                    m = int(c[min(int(np.searchsorted(self.cum[m], u_pick[b], side="right")), len(c) - 1)])
+                    st["flip"] += 1
+                meta[b] = m
+        return (torch.tensor(meta, dtype=torch.long, device=dev), torch.tensor(out_use, dtype=torch.bool, device=dev),
+                torch.tensor(kinds, dtype=torch.long, device=dev), st)
 
 
 @torch.no_grad()

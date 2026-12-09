@@ -34,6 +34,37 @@ from projects.mmdet3d_plugin.core.evaluation.eval_hooks import (
     CustomDistEvalHook,
 )
 from projects.mmdet3d_plugin.datasets import custom_build_dataset
+from mmcv.runner import Hook
+import json
+
+
+class FeedbackMixIterLogHook(Hook):
+    """action_source="mix" 학습: iter마다 실제로 뽑힌 되먹임 종류 개수(log_vars의 fbmix_*)와
+    그 iter에 optimizer step이 적용됐는지(감시 파라미터 값이 바뀌었는지)를 work_dir/feedback_mix_iter.jsonl에 한 줄씩 기록.
+    TextLogger는 interval 평균만 남기므로 iter 단위 확인용."""
+
+    def __init__(self, path):
+        self.path = path
+        self.watch = None
+        self.prev = None
+
+    def before_run(self, runner):
+        model = runner.model.module if hasattr(runner.model, "module") else runner.model
+        name, self.watch = next((n, p) for n, p in model.named_parameters()
+                                if p.requires_grad and "motion_plan_head" in n)
+        self.prev = self.watch.detach().clone()
+        runner.logger.info(f"FeedbackMixIterLogHook -> {self.path} (opt step watch: {name})")
+
+    def after_train_iter(self, runner):
+        cur = self.watch.detach()
+        step = not torch.equal(cur, self.prev)
+        self.prev = cur.clone()
+        lv = runner.outputs.get("log_vars", {})
+        rec = dict(iter=runner.iter + 1, opt_step=step)
+        rec.update({k[6:]: int(round(v)) for k, v in lv.items() if k.startswith("fbmix_")})
+        if runner.rank == 0:
+            with open(self.path, "a") as f:
+                f.write(json.dumps(rec) + "\n")
 
 
 def custom_train_detector(
@@ -218,6 +249,11 @@ def custom_train_detector(
         )
         eval_hook = CustomDistEvalHook if distributed else EvalHook
         runner.register_hook(eval_hook(val_dataloader, **eval_cfg), priority='LOW')
+
+    # action_source="mix": iter마다 뽑힌 되먹임 종류 개수 기록 (config를 gt와 같게 두려고 여기서 자동 등록)
+    _lang = cfg.model.get("head", {}).get("motion_plan_head", {}).get("language_module", {}) or {}
+    if _lang.get("enabled", False) and _lang.get("action_source") == "mix":
+        runner.register_hook(FeedbackMixIterLogHook(osp.join(cfg.work_dir, "feedback_mix_iter.jsonl")), priority="LOW")
 
     # user-defined hooks
     if cfg.get("custom_hooks", None):

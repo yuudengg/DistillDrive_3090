@@ -32,7 +32,7 @@ from ..instance_bank import topk
 from ..language import build_language_module
 from ..language.packet import split_packet
 from .safety_check import check_rollback_cfg
-from .meta_action import FEEDBACK_ACTION_SOURCES, gt_meta_action
+from .meta_action import FEEDBACK_ACTION_SOURCES, MIX_STAT_KEYS, FeedbackMixSampler, gt_meta_action
 
 
 @HEADS.register_module()
@@ -140,6 +140,14 @@ class MotionPlanningHead(BaseModule):
         assert self.action_source in FEEDBACK_ACTION_SOURCES, (
             f"language_module.action_source={self.action_source!r}, expected one of {FEEDBACK_ACTION_SOURCES}"
         )
+        # "mix"  = 학습 중 샘플마다 gt / rule / 틀리게 섞은 gt / 끔 중 하나 (meta_action.py MIX_*). 평가(eval)에서는 rule
+        self._mix_sampler = None
+        self._mix_stats = None
+        if self.action_source == "mix":
+            seed = lang_cfg.get("mix_seed", torch.initial_seed())  # train.py set_random_seed(--seed)가 build 전에 불림
+            if torch.distributed.is_available() and torch.distributed.is_initialized():
+                seed += torch.distributed.get_rank()
+            self._mix_sampler = FeedbackMixSampler(int(seed))
         check_rollback_cfg(lang_cfg)  # 롤백(B): 설정 값 오타·조합 실수를 만들 때 바로 확인 (학습 전에 멈춤)
         # 켜져 있을 때만 만든다 (off면 언어 모델(1.8B)도 안 불러옴)
         self.adaln = None
@@ -653,9 +661,26 @@ class MotionPlanningHead(BaseModule):
             instance_feature, num_anchor, det_confidence, det_anchors, det_classification,
             map_feat, plan_query, plan_reg, plan_cls, metas,
         )
-        if self.action_source == "rule":
+        if self.action_source == "rule" or (self.action_source == "mix" and not self.training):
             return packet["meta_action"].to(use.device).long(), use
+        if self.action_source == "mix":
+            gt_idx, gt_valid = gt_meta_action(
+                self.lang_packet_builder.meta_head,
+                metas["gt_ego_fut_trajs"],
+                metas.get("gt_ego_fut_masks"),
+            )
+            meta_idx, use, _kind, st = self._mix_sampler(
+                use, gt_idx, gt_valid, packet["meta_action"].long())
+            self._add_mix_stats(st)
+            return meta_idx, use
         return self._query_language(packet, use)
+
+    def _add_mix_stats(self, st):
+        """mix 카운트를 이번 forward 동안 누적 (refine이 여러 번이면 합산). loss()에서 log_vars로 내보내고 비운다."""
+        if self._mix_stats is None:
+            self._mix_stats = dict.fromkeys(MIX_STAT_KEYS, 0)
+        for k, v in st.items():
+            self._mix_stats[k] += v
 
     def _query_language(self, packet, use):
         """트리거된 샘플만 언어 모델에 묻는다 (infer_batch).
@@ -913,6 +938,13 @@ class MotionPlanningHead(BaseModule):
         if self.vae_model is True:
             distributioon_loss = self.loss_vae_gen(planning_model_outs['distribution'], motion_loss_cache, self.agent_indices)
             loss.update(distributioon_loss)    
+        # mix: 이번 iter에 실제로 뽑힌 종류별 개수 (키에 'loss'가 없어 합산 손실에는 안 들어가고 로그에만 남음)
+        if self.action_source == "mix" and self.use_feedback:
+            st = self._mix_stats or dict.fromkeys(MIX_STAT_KEYS, 0)
+            dev = planning_model_outs["classification"][0].device
+            for k in MIX_STAT_KEYS:
+                loss[f"fbmix_{k}"] = torch.tensor(float(st[k]), device=dev)
+            self._mix_stats = None
         return loss
 
     def feature_aggregation(self,
