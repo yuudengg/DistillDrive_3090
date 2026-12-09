@@ -1,4 +1,4 @@
-"""Evaluate the gt feedback checkpoint with an LM + rule combined action (no retraining).
+"""Evaluate a feedback checkpoint (gt or mix config) with an LM + rule combined action (no retraining).
 
 Same procedure as feedback_action_eval.py (repo mode, queue "source", seed 0, full val, batch 1).
 Per triggered frame f, with LM = table[f] (eval_test.jsonl lm_meta) and RULE = the rule action
@@ -8,6 +8,7 @@ Per triggered frame f, with LM = table[f] (eval_test.jsonl lm_meta) and RULE = t
   --policy conservative : longitudinal = slower of LM / RULE (accelerate > keep > decelerate > stop,
                           i.e. the larger index), lateral = driving command (gt_ego_fut_cmd)
   --policy lm_brake_only: LM if LM longitudinal is decelerate or stop, else RULE
+  --policy lm           : LM (unmatched frames -> RULE)
 
 meta_idx = lateral * 4 + longitudinal (meta_action.py numbering).
 Writes report.json and frames.json (per frame: trig, gt, gt_valid, lm, rule, meta, used, src).
@@ -32,9 +33,11 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--config", required=True)
 ap.add_argument("--ckpt", required=True)
 ap.add_argument("--out-dir", required=True)
-ap.add_argument("--policy", choices=["conservative", "lm_brake_only"], required=True)
+ap.add_argument("--policy", choices=["conservative", "lm_brake_only", "lm"], required=True)
 ap.add_argument("--table", required=True)
 ap.add_argument("--seed", type=int, default=0)
+ap.add_argument("--queue", choices=["source", "matmul"], default="source",
+                help="InstanceQueue.prepare_motion: source (this branch, broadcast) or matmul (bit-exact, -10 ms)")
 ap.add_argument("--limit", type=int, default=None, help="first N frames, no metrics (smoke test)")
 args = ap.parse_args()
 
@@ -42,6 +45,8 @@ args = ap.parse_args()
 def combine(policy, lm, rule, cmd_lat):
     if lm is None:
         return rule, "rule_unmatched"
+    if policy == "lm":
+        return lm, "lm"
     if policy == "conservative":
         return cmd_lat * NL + max(lm % NL, rule % NL), "conservative"
     if lm % NL in (DEC, STOP):
@@ -59,9 +64,9 @@ def main():
     model, _ = C.build_model(cfg, ckpt=args.ckpt)
     C.apply_precision(model, "repo")
     model.cuda().eval()
-    C.set_queue_variant("source")
+    C.set_queue_variant(args.queue)
     head = model.head.motion_plan_head
-    assert head.use_feedback and head.action_source == "gt", "expects the gt feedback config"
+    assert head.use_feedback and head.action_source in ("gt", "mix"), "expects the gt / mix feedback config"
     head.action_source = "rule"  # orig _feedback_action now returns the rule action
 
     dataset, loader = C.build_test_loader(cfg, work_dir=args.out_dir)
@@ -111,7 +116,7 @@ def main():
     scored = [r for r in used if r.get("gt_valid")]
     from collections import Counter
     report = dict(
-        policy=args.policy, table=args.table, config=args.config, ckpt=args.ckpt, variant="source", mode="repo",
+        policy=args.policy, table=args.table, config=args.config, ckpt=args.ckpt, variant=args.queue, mode="repo",
         seed=args.seed, inference_min=(time.time() - t0) / 60, n_frames=len(results),
         n_triggered=sum(r.get("trig", False) for r in rec), n_used=len(used),
         feedback_ratio=len(used) / len(results),

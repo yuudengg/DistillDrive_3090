@@ -5,6 +5,7 @@ metrics via infer_bench.evaluate); only the action given to the triggered sample
 
   --action off          use_feedback=False (1st pass only)
   --action rule         action_source="rule" (meta action of the 1st-pass selected plan)
+  --action gt            runtime GT action (= gt mode; frames with an invalid GT future -> no feedback)
   --action table --table T.json    {val frame index: meta_idx}; frames not in T -> no feedback
   --action noisy --acc A --repl R.json   runtime GT action, replaced with prob. 1-A by another *speed*
                         action of the same lateral group, drawn from R's per-class LM confusion.
@@ -32,12 +33,14 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--config", required=True)
 ap.add_argument("--ckpt", required=True)
 ap.add_argument("--out-dir", required=True)
-ap.add_argument("--action", choices=["off", "rule", "table", "noisy"], required=True)
+ap.add_argument("--action", choices=["off", "rule", "gt", "table", "noisy"], required=True)
 ap.add_argument("--table", default=None)
 ap.add_argument("--acc", type=float, default=None)
 ap.add_argument("--repl", default=None)
 ap.add_argument("--noise-seed", type=int, default=0)
 ap.add_argument("--seed", type=int, default=0)
+ap.add_argument("--queue", choices=["source", "matmul"], default="source",
+                help="InstanceQueue.prepare_motion: source (this branch, broadcast) or matmul (bit-exact, -10 ms)")
 ap.add_argument("--limit", type=int, default=None, help="first N frames, no metrics (smoke test)")
 args = ap.parse_args()
 
@@ -52,9 +55,10 @@ def main():
     model, _ = C.build_model(cfg, ckpt=args.ckpt)
     C.apply_precision(model, "repo")
     model.cuda().eval()
-    C.set_queue_variant("source")
+    C.set_queue_variant(args.queue)
     head = model.head.motion_plan_head
-    assert head.use_feedback and head.action_source == "gt", "expects the gt feedback config"
+    # gt config, or the mix config (identical except action_source; mix trains with mixed actions)
+    assert head.use_feedback and head.action_source in ("gt", "mix"), "expects the gt / mix feedback config"
 
     dataset, loader = C.build_test_loader(cfg, work_dir=args.out_dir)
     n = len(dataset)
@@ -87,9 +91,9 @@ def main():
             m = table.get(f)
             u = bool(use[0]) and m is not None
             m = 0 if m is None else m
-        else:  # noisy
+        else:  # gt / noisy
             u, m = bool(use[0]) and v, g
-            if v and u_flip[f] < 1.0 - args.acc:
+            if args.action == "noisy" and v and u_flip[f] < 1.0 - args.acc:
                 c = repl[g]
                 m = int(c["cands"][min(np.searchsorted(np.cumsum(c["probs"]), u_pick[f], side="right"), len(c["cands"]) - 1)])
         frames[f].update(gt=g, gt_valid=v, meta=m, used=u)
@@ -125,7 +129,7 @@ def main():
     scored = [r for r in used if r.get("gt_valid")]
     report = dict(
         action=args.action, table=args.table, acc_target=args.acc, noise_seed=args.noise_seed,
-        config=args.config, ckpt=args.ckpt, variant="source", mode="repo", seed=args.seed,
+        config=args.config, ckpt=args.ckpt, variant=args.queue, mode="repo", seed=args.seed,
         inference_min=(time.time() - t0) / 60, n_frames=len(results),
         n_triggered=sum(r.get("trig", False) for r in rec), n_used=len(used),
         feedback_ratio=len(used) / len(results),
