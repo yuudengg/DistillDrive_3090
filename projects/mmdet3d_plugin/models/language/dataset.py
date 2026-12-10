@@ -6,7 +6,7 @@ import torch
 from torch.utils.data import Dataset
 
 from .packet import load_packet
-from .prompt import describe_objects, map_context_from_raw, scene_text_from_edump, scene_text_from_info, validate_reason
+from .prompt import describe_objects, ego_accel, map_context_from_raw, scene_text_from_edump, scene_text_from_info, validate_reason
 
 
 class ReasonPacketDataset(Dataset):
@@ -84,7 +84,8 @@ class ReasonTextDataset(Dataset):
     """
 
     def __init__(self, label_file: str, info_pkl: str, validate: bool = True, max_samples: int = None, object_topn: int = 8,
-                 with_path: bool = False, with_map: bool = True, map_info: dict = None):
+                 with_path: bool = False, with_map: bool = True, map_info: dict = None, with_accel: bool = False):
+        # with_accel: 'accel' (ego_status[0], m/s^2) in the Ego line (A plan, 2026-12-10). Missing -> 'accel unknown'.
         # map_info: raw HD-map distances by token (load_map_info). Given -> 'Map ahead' comes from it with the
         # command rule (map_context_from_raw) instead of the label's GT-cleaned map_context.
         import pickle
@@ -95,7 +96,7 @@ class ReasonTextDataset(Dataset):
                 data = pickle.load(f)
             infos = data["infos"] if isinstance(data, dict) else data
             by_token.update({info["token"]: info for info in infos})
-        rows, texts, n_missing, n_bad, n_no_speed, n_no_map = [], {}, 0, 0, 0, 0
+        rows, texts, n_missing, n_bad, n_no_speed, n_no_map, n_no_accel = [], {}, 0, 0, 0, 0, 0
         use_raw = with_map and map_info is not None
         with open(label_file, "r", encoding="utf-8") as f:
             for line in f:
@@ -118,9 +119,11 @@ class ReasonTextDataset(Dataset):
                 else:
                     n_no_map += with_map and "map_context" not in row
                     mc = row.get("map_context")
+                if with_accel:
+                    n_no_accel += ego_accel(info.get("ego_status")) != ego_accel(info.get("ego_status"))  # NaN
                 texts[row["sample_token"]] = scene_text_from_info(
                     info, speed=speed, command=row.get("command"), topn=object_topn, with_path=with_path,
-                    map_context=mc, with_map=with_map)
+                    map_context=mc, with_map=with_map, with_accel=with_accel)
                 rows.append(row)
         if max_samples:
             rows = rows[:max_samples]
@@ -132,6 +135,8 @@ class ReasonTextDataset(Dataset):
             self.stats["no_map_context"] = n_no_map
         if use_raw:
             self.stats["map_source"] = "map_info"
+        if with_accel:  # frames without CAN bus (ego_status all zero) read 'accel unknown'
+            self.stats["no_accel"] = n_no_accel
 
     def __len__(self):
         return len(self.rows)
@@ -179,7 +184,7 @@ class EdumpTextDataset(Dataset):
 
     def __init__(self, label_file: str, dump_dir: str, plan: str = "B", split: str = None, validate: bool = True,
                  max_samples: int = None, object_topn: int = 8, with_path: bool = False, meta_head=None,
-                 with_map: bool = True, map_info: dict = None):
+                 with_map: bool = True, map_info: dict = None, with_accel: bool = False):
         # map_info: as in ReasonTextDataset, looked up by the frame's sample_token (same ego pose), with E's command
         frames = load_edump(dump_dir, split)
         if not frames:
@@ -203,7 +208,8 @@ class EdumpTextDataset(Dataset):
                 else:
                     mc = row.get("map_context")
                 texts[row["sample_token"]] = scene_text_from_edump(rec, topn=object_topn, plan=plan, with_path=with_path,
-                                                                   map_context=mc, with_map=with_map)
+                                                                   map_context=mc, with_map=with_map,
+                                                                   with_accel=with_accel)
                 if meta_head is not None:
                     import numpy as np
 

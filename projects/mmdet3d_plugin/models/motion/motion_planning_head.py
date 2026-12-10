@@ -592,6 +592,7 @@ class MotionPlanningHead(BaseModule):
                 cmd=metas.get("gt_ego_fut_cmd") if isinstance(metas, dict) else None,
                 map_feat=map_instance_feature_selected,
                 ego_speed=self._ego_speed(metas),
+                ego_accel=self._ego_accel(metas),
             )
 
         self.instance_queue.cache_motion(instance_feature[:, :num_anchor], det_output, metas)
@@ -694,6 +695,7 @@ class MotionPlanningHead(BaseModule):
             cmd=metas.get("gt_ego_fut_cmd") if isinstance(metas, dict) else None,
             map_feat=map_feat,
             ego_speed=self._ego_speed(metas),
+            ego_accel=self._ego_accel(metas),
         )
 
     @staticmethod
@@ -706,6 +708,19 @@ class MotionPlanningHead(BaseModule):
         if not torch.is_tensor(es):
             es = torch.stack([torch.as_tensor(e) for e in es])
         return es.reshape(es.shape[0], -1)[:, 6].float()
+
+    @staticmethod
+    def _ego_accel(metas):
+        """전방 가속도 [B] (m/s^2) = metas["ego_status"]의 0번째 칸 (CAN bus pose accel, 차량 좌표 x=전방).
+        CAN bus가 없는 장면(ego_status 전부 0)은 NaN -> 언어 입력에 'accel unknown'. 없으면 None."""
+        es = metas.get("ego_status") if isinstance(metas, dict) else None
+        if es is None:
+            return None
+        if not torch.is_tensor(es):
+            es = torch.stack([torch.as_tensor(e) for e in es])
+        es = es.reshape(es.shape[0], -1).float()
+        no_can = (es == 0).all(dim=1)
+        return torch.where(no_can, torch.full_like(es[:, 0], float("nan")), es[:, 0])
 
     @staticmethod
     def _scene_input(packet, b):

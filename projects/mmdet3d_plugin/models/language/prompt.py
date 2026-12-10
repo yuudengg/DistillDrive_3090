@@ -215,7 +215,7 @@ def load_map_info(paths) -> dict:
 
 def describe_scene(xy: Sequence = (), labels: Sequence = (), conf: Optional[Sequence] = None, topn: int = 8,
                    speed: Optional[float] = None, command=None, traj: Optional[Sequence] = None,
-                   map_context=None, with_map: bool = True) -> str:
+                   map_context=None, with_map: bool = True, accel: Optional[float] = None) -> str:
     """'Ego: speed 4.2 m/s, command turn left\nMap ahead: intersection 4m\nNearby objects: car 12m ahead, 3m left; ...'
 
     One formatter for both sources so training text (GT pkl + label) and inference text (driving-model packet) match.
@@ -225,6 +225,9 @@ def describe_scene(xy: Sequence = (), labels: Sequence = (), conf: Optional[Sequ
     labels: class ids or class names. conf None = all detections kept (GT boxes).
     traj: [T, 2] positions, only for the old input format (ablation); leave None.
     map_context: label 'map_context' dict (see describe_map). with_map=False drops the line (input without map).
+    accel: forward acceleration m/s^2 (ego_status[0], CAN bus, ego frame), A plan (2026-12-10). None -> not in the
+           text at all (the format of the models trained before); NaN -> 'accel unknown'.
+           'Ego: speed 4.2 m/s, accel -1.3 m/s2, command go straight'
     """
     lines = []
     if traj is not None:
@@ -233,7 +236,11 @@ def describe_scene(xy: Sequence = (), labels: Sequence = (), conf: Optional[Sequ
     speed = None if speed is None else float(speed)
     speed_txt = "unknown" if speed is None or speed != speed else f"{max(speed, 0.0):.1f} m/s"
     ci = command_index(command)
-    lines.append(f"Ego: speed {speed_txt}, command {COMMAND_NAMES[ci] if ci is not None else 'unknown'}")
+    accel_txt = ""
+    if accel is not None:
+        accel = float(accel)
+        accel_txt = ", accel unknown" if accel != accel else f", accel {round(accel, 1) + 0.0:+.1f} m/s2"
+    lines.append(f"Ego: speed {speed_txt}{accel_txt}, command {COMMAND_NAMES[ci] if ci is not None else 'unknown'}")
     if with_map:
         lines.append(f"Map ahead: {describe_map(map_context)}")
     labels = _to_list(labels)
@@ -244,14 +251,19 @@ def describe_scene(xy: Sequence = (), labels: Sequence = (), conf: Optional[Sequ
 
 
 def scene_text_from_info(info: dict, speed: Optional[float] = None, command=None, topn: int = 8,
-                         with_path: bool = False, map_context=None, with_map: bool = True) -> str:
+                         with_path: bool = False, map_context=None, with_map: bool = True,
+                         with_accel: bool = False) -> str:
     """Training text from a nuScenes info dict (GT boxes), no driving model needed.
 
     speed: m/s. Taken from info['ego_status'][6] when the pkl has it, else the caller passes it
            (label 'current_speed' = the same ego_status[6], in m/s).
     command: info['gt_ego_fut_cmd'] when present (the same command the driving model gets), else the given one.
     map_context: the label row's 'map_context' (the pkl has no map distances).
+    with_accel: add the acceleration ego_status[0] (NaN 'unknown' when the pkl has no ego_status).
     """
+    accel = None
+    if with_accel:
+        accel = ego_accel(info.get("ego_status"))
     if info.get("ego_status") is not None:
         speed = float(_to_list(info["ego_status"])[6])
     if info.get("gt_ego_fut_cmd") is not None:
@@ -266,10 +278,23 @@ def scene_text_from_info(info: dict, speed: Optional[float] = None, command=None
     boxes, names = _to_list(info["gt_boxes"]), _to_list(info["gt_names"])
     keep = [i for i, v in enumerate(valid) if v and names[i] in CLASS_NAMES]
     return describe_scene([boxes[i][:2] for i in keep], [names[i] for i in keep], topn=topn,
-                          speed=speed, command=command, traj=traj, map_context=map_context, with_map=with_map)
+                          speed=speed, command=command, traj=traj, map_context=map_context, with_map=with_map,
+                          accel=accel)
 
 
-def scene_text_from_packet(pkt: dict, topn: int = 8, with_path: bool = False, with_map: bool = True) -> str:
+def ego_accel(ego_status) -> float:
+    """Forward acceleration m/s^2 = ego_status[0] (nuscenes_converter.get_ego_status: CAN bus pose 'accel', ego frame,
+    x forward). NaN when missing or when the scene has no CAN bus (ego_status all zero)."""
+    if ego_status is None:
+        return float("nan")
+    es = [float(v) for v in _to_list(ego_status)]
+    if not es or not any(es):
+        return float("nan")
+    return es[0]
+
+
+def scene_text_from_packet(pkt: dict, topn: int = 8, with_path: bool = False, with_map: bool = True,
+                           with_accel: bool = False) -> str:
     """Inference text from one packet (split_packet output): speed / command / map / detected agents.
 
     Packets dumped before 2026-12-03 have no 'speed' / 'command' -> 'unknown' (re-dump them).
@@ -278,11 +303,12 @@ def scene_text_from_packet(pkt: dict, topn: int = 8, with_path: bool = False, wi
     """
     return describe_scene(pkt["agent_xy"], pkt["agent_labels"], pkt["agent_conf"], topn=topn,
                           speed=pkt.get("speed"), command=pkt.get("command"),
-                          traj=pkt["traj"] if with_path else None, map_context=pkt.get("map_context"), with_map=with_map)
+                          traj=pkt["traj"] if with_path else None, map_context=pkt.get("map_context"), with_map=with_map,
+                          accel=pkt.get("accel", float("nan")) if with_accel else None)
 
 
 def scene_text_from_edump(rec: dict, topn: int = 8, plan: str = "B", with_path: bool = False, map_context=None,
-                          with_map: bool = True) -> str:
+                          with_map: bool = True, with_accel: bool = False) -> str:
     """Text from one frame of the model-E dump (tools/feasibility/lang_dump.py on exp/lang-dump), same format as
     the training text: E's current speed (ego.speed = ego_status[6]), the command and E's detections.
 
@@ -293,7 +319,8 @@ def scene_text_from_edump(rec: dict, topn: int = 8, plan: str = "B", with_path: 
     det = rec["det"]
     return describe_scene([b[:2] for b in _to_list(det["boxes"])], _to_list(det["labels"]), _to_list(det["cls_scores"]),
                           topn=topn, speed=rec["ego"]["speed"], command=rec["cmd"],
-                          traj=rec[plan]["traj"] if with_path else None, map_context=map_context, with_map=with_map)
+                          traj=rec[plan]["traj"] if with_path else None, map_context=map_context, with_map=with_map,
+                          accel=ego_accel(rec["ego"].get("ego_status")) if with_accel else None)
 
 
 # ----------------------------------------------------------------------------------
