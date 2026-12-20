@@ -42,6 +42,8 @@ ap.add_argument("--seed", type=int, default=0)
 ap.add_argument("--queue", choices=["source", "matmul"], default="source",
                 help="InstanceQueue.prepare_motion: source (this branch, broadcast) or matmul (bit-exact, -10 ms)")
 ap.add_argument("--limit", type=int, default=None, help="first N frames, no metrics (smoke test)")
+ap.add_argument("--dump-plan", action="store_true",
+               help="also save plan.npy = per-frame final_planning [N, T, 2] (ego frame, cumulative), for per-frame L2")
 args = ap.parse_args()
 
 
@@ -141,6 +143,9 @@ def main():
         report["action_acc_on_triggered_valid"] = float(np.mean([r["meta"] == r["gt"] for r in valid])) if valid else None
         report["lateral_kept"] = all(r["meta"] // 4 == r["gt"] // 4 for r in valid)
     json.dump(rec, open(os.path.join(args.out_dir, "frames.json"), "w"))
+    if args.dump_plan:
+        np.save(os.path.join(args.out_dir, "plan.npy"),
+                np.stack([r["img_bbox"]["final_planning"].detach().cpu().numpy() for r in results]).astype(np.float32))
     if args.limit is None:
         summary, full = evaluate(cfg, dataset, results)
         report["eval"] = summary
