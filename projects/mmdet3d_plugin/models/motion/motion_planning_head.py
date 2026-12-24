@@ -74,6 +74,7 @@ class MotionPlanningHead(BaseModule):
         planning_decoder=None,
         num_det=50,
         num_map=10,
+        ego_status_input=None,
     ):
 
         super(MotionPlanningHead, self).__init__()
@@ -254,6 +255,29 @@ class MotionPlanningHead(BaseModule):
         self.num_det = num_det
         self.num_map = num_map
 
+        # 측정 ego status(CAN) 입력 기준선 (2026-12-24). None = D 원래 구조 (파라미터·연산 추가 없음).
+        # dict(speed_idx=6, accel_idx=0): ego_status[speed_idx] (CAN pose vel x, m/s),
+        # ego_status[accel_idx] (CAN pose accel x, m/s^2), CAN 유무 플래그 3개 값을 MLP로 임베딩해서
+        # 디코더에 들어가는 ego 쿼리(3*ME개 전부)에 더한다. 마지막 층 0 초기화 -> 학습 시작 시 D와 같은 출력.
+        self.ego_status_input = ego_status_input
+        if ego_status_input is not None:
+            self.ego_status_encoder = nn.Sequential(
+                nn.Linear(3, embed_dims), nn.ReLU(inplace=True), nn.Linear(embed_dims, embed_dims))
+
+    def _ego_status_vec(self, metas, ref):
+        """[B, 3] = (speed, accel, has_can). CAN 없는 프레임(ego_status 10칸 전부 0, nuscenes_converter가
+        CAN 메시지를 못 찾으면 0으로 채움)은 accel=0, has_can=0. 가속도 LM의 'accel unknown'과 같은 기준이고
+        speed는 LM처럼 ego_status 값 그대로(이때 0). 학습·평가·주행 모두 이 함수 하나로 처리."""
+        es = metas["ego_status"]
+        if not torch.is_tensor(es):
+            es = torch.stack([torch.as_tensor(e) for e in es])
+        es = es.to(device=ref.device, dtype=torch.float32).reshape(ref.shape[0], -1)
+        cfg = self.ego_status_input
+        has_can = (es.abs().sum(-1) > 0).float()
+        speed = es[:, cfg["speed_idx"]]
+        accel = es[:, cfg["accel_idx"]] * has_can
+        return torch.stack([speed, accel, has_can], dim=-1)
+
     def init_weights(self):
         for i, op in enumerate(self.operation_order):
             if self.layers[i] is None:
@@ -265,6 +289,9 @@ class MotionPlanningHead(BaseModule):
         for m in self.modules():
             if hasattr(m, "init_weight"):
                 m.init_weight()
+        if self.ego_status_input is not None:
+            nn.init.zeros_(self.ego_status_encoder[-1].weight)
+            nn.init.zeros_(self.ego_status_encoder[-1].bias)
 
     def get_motion_anchor(
         self, 
@@ -387,12 +414,16 @@ class MotionPlanningHead(BaseModule):
         temp_instance_feature = temp_instance_feature.flatten(0, 1) # [B * N1, T, D]
         temp_anchor_embed = temp_anchor_embed.flatten(0, 1) # [B * N1, T, D]
         temp_mask = temp_mask.flatten(0, 1) # [B * N1, T]
+        # KD encoder_feature 목표는 D와 같게 ego 입력을 더하기 전 값으로 둔다
+        ego_feature_memory = ego_feature.clone()
+        if self.ego_status_input is not None:
+            ego_feature = ego_feature + self.ego_status_encoder(
+                self._ego_status_vec(metas, ego_feature)).unsqueeze(1).to(ego_feature.dtype)
         # =========== cat instance and ego ===========
         instance_feature_selected = torch.cat([instance_feature_selected, ego_feature], dim=1)
         anchor_embed_selected = torch.cat([anchor_embed_selected, ego_anchor_embed], dim=1)
         instance_feature = torch.cat([instance_feature, ego_feature], dim=1)
         anchor_embed = torch.cat([anchor_embed, ego_anchor_embed], dim=1)
-        ego_feature_memory = ego_feature.clone()
         # training stage
         if self.training:
             gt_ego_fut_trajs = metas['gt_ego_fut_trajs'] # [B, T1, 2]
