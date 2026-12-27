@@ -30,7 +30,10 @@ def row(log, key):
 
 
 def one(d):
-    l2, col = row(os.path.join(d, "eval.log"), "L2"), row(os.path.join(d, "eval.log"), "obj_box_col")
+    lg = os.path.join(d, "eval.log")
+    if not os.path.exists(lg):  # mix_off_dump: log saved next to the folder
+        lg = d.rstrip("/") + ".log"
+    l2, col = row(lg, "L2"), row(lg, "obj_box_col")
     rep = json.load(open(os.path.join(d, "report.json")))
     return dict(L2_1s=l2[1], L2_2s=l2[3], L2_3s=l2[5], L2=l2[6], col=col[6], NDS=rep["eval"]["NDS"],
                 fb=rep.get("feedback_ratio"))
