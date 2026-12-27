@@ -40,6 +40,8 @@ ap.add_argument("--repeats", type=int, default=2)
 ap.add_argument("--full-tokens", type=int, default=80)
 ap.add_argument("--seed", type=int, default=0)
 ap.add_argument("--queue", default="matmul", choices=["source", "matmul", "original"])
+ap.add_argument("--lm-precision", default="8bit", choices=["8bit", "fp16"],
+                help="8bit = bitsandbytes int8 (team default); fp16 = same base + LoRA, no quantization, float16")
 args = ap.parse_args()
 MB = 2 ** 20
 
@@ -54,6 +56,20 @@ def stats(x):
         return dict(n=0)
     return dict(n=int(len(x)), mean=float(x.mean()), std=float(x.std()), median=float(np.median(x)),
                 p90=float(np.percentile(x, 90)), p99=float(np.percentile(x, 99)), max=float(x.max()))
+
+
+def load_lm(precision, ckpt, lm_path, max_new_tokens):
+    """8bit: the team path (HFLanguageModule load_in_8bit). fp16: the same base model + the same LoRA / projector
+    weights in float16 on the GPU (HFLanguageModule's own unquantized path would use bfloat16)."""
+    from projects.mmdet3d_plugin.models.language import language_module as LMmod
+    if precision == "8bit":
+        return LMmod.HFLanguageModule(ckpt_dir=ckpt, lm_path=lm_path, load_in_8bit=True, max_new_tokens=max_new_tokens)
+    import os
+    from projects.mmdet3d_plugin.models.language.language_head import LanguageHead
+    cfg = json.load(open(os.path.join(ckpt, "language_head.json")))
+    head = LanguageHead.from_pretrained(lm_path, torch_dtype=torch.float16, **cfg).load(ckpt).cuda()
+    return LMmod.HFLanguageModule(head=head, max_new_tokens=max_new_tokens,
+                                  with_accel=LMmod.HFLanguageModule._trained_with_accel(ckpt))
 
 
 def device_used_mb():
@@ -75,7 +91,8 @@ if __name__ == "__main__":
     raw_map = json.load(open(args.map_info))
 
     torch.cuda.synchronize()
-    rep = dict(config=args.config, ckpt=args.ckpt, lm_ckpt=args.lm_ckpt, queue=args.queue, mode="repo",
+    rep = dict(config=args.config, ckpt=args.ckpt, lm_ckpt=args.lm_ckpt, lm_precision=args.lm_precision,
+               queue=args.queue, mode="repo",
                warmup=args.warmup, iters=args.iters, repeats=args.repeats,
                device_used_before_MB=device_used_mb(), device_total_MB=torch.cuda.mem_get_info()[1] / MB)
 
@@ -86,10 +103,10 @@ if __name__ == "__main__":
     torch.cuda.reset_peak_memory_stats()
     a0 = torch.cuda.memory_allocated()
     t0 = time.perf_counter()
-    lm = LMmod.HFLanguageModule(ckpt_dir=args.lm_ckpt, lm_path=args.lm_path, load_in_8bit=True,
-                                max_new_tokens=args.full_tokens)
+    lm = load_lm(args.lm_precision, args.lm_ckpt, args.lm_path, args.full_tokens)
     torch.cuda.synchronize()
     rep["lm_load_s"] = time.perf_counter() - t0
+    rep["lm_param_dtypes"] = sorted({str(p.dtype) for p in lm.head.lm.parameters()})
     # the 8bit HF load leaves torch's default dtype at float16 -> the driving model built afterwards would get
     # fp16 parameters (dtype error in the det head). Restore float32 (the driving model's own precision setup).
     rep["default_dtype_after_lm_load"] = str(torch.get_default_dtype())
