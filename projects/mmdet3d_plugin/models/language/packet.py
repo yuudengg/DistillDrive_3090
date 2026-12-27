@@ -96,6 +96,7 @@ class LangPacketBuilder(nn.Module):
         cmd=None,  # [B, 3] gt_ego_fut_cmd; if None the globally best mode is used
         map_feat=None,  # [B, M', D]
         ego_speed=None,  # [B] current speed in m/s (metas["ego_status"][:, 6]); None -> NaN ("unknown" in the text)
+        ego_accel=None,  # [B] forward acceleration m/s^2 (metas["ego_status"][:, 0]); None -> NaN
     ) -> Dict[str, torch.Tensor]:
         bs, n_agent, dim = agent_feat.shape
         device = agent_feat.device
@@ -153,6 +154,10 @@ class LangPacketBuilder(nn.Module):
 
         # ---------- what the LM's text input needs besides the agents: route command + current speed ----------
         command = cmd.argmax(dim=-1).long() if cmd is not None else torch.full((bs,), -1, dtype=torch.long, device=device)
+        if ego_accel is None:
+            accel = torch.full((bs,), float("nan"), device=device)
+        else:
+            accel = torch.as_tensor(ego_accel, dtype=torch.float32, device=device).detach().reshape(bs)
         if ego_speed is None:
             speed = torch.full((bs,), float("nan"), device=device)
         else:
@@ -169,7 +174,8 @@ class LangPacketBuilder(nn.Module):
             "agent_labels": lab.long(),  # [B, K]
             "agent_conf": top_conf.float(),  # [B, K]
             "command": command,  # [B] 0 right, 1 left, 2 straight (-1: no command given)
-            "speed": speed.float(),  # [B] m/s (NaN: not given)
+            "speed": speed.float(),
+            "accel": accel.float(),  # [B] m/s^2 (NaN: not given / no CAN bus); in the text only for with_accel LMs  # [B] m/s (NaN: not given)
         }
 
 

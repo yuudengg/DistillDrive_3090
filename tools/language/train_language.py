@@ -77,6 +77,9 @@ def main():
     ap.add_argument("--map-info", nargs="+", default=None,
                     help="map_info_{split}.json (05_map_extract_val.py, raw HD-map distances by token): 'Map ahead' "
                          "from these with the command rule instead of the labels' GT-cleaned map_context")
+    ap.add_argument("--with-accel", action="store_true",
+                    help="text route: 'accel' (ego_status[0], CAN bus forward acceleration m/s^2) in the Ego line "
+                         "(A plan, 2026-12-10). Train and evaluate with the same setting")
     ap.add_argument("--val-labels", default=None)
     ap.add_argument("--val-packets", default=None)
     ap.add_argument("--val-pkl", nargs="+", default=None)
@@ -109,6 +112,8 @@ def main():
         ap.error("give exactly one of --packets (embedding route) or --pkl (text route)")
     if args.map_info and (args.no_map or not args.pkl):
         ap.error("--map-info fills the 'Map ahead' line of the text route: use it with --pkl and without --no-map")
+    if args.with_accel and not args.pkl:
+        ap.error("--with-accel is for the text route: use it with --pkl")
     if args.pkl and args.stage != 2:
         ap.error("the text route has no projector: train LoRA with --stage 2")
 
@@ -125,7 +130,7 @@ def main():
     def make_ds(labels, packets, pkl):
         if pkl:
             return lang.ReasonTextDataset(labels, pkl, max_samples=args.max_samples, with_map=not args.no_map,
-                                          map_info=map_info)
+                                          map_info=map_info, with_accel=args.with_accel)
         return lang.ReasonPacketDataset(labels, packets, meta_source=args.meta_source, with_objects=args.with_objects,
                                         lang=args.lang, max_samples=args.max_samples)
 

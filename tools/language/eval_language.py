@@ -70,6 +70,9 @@ def main():
     ap.add_argument("--map-info", nargs="+", default=None,
                     help="map_info_{split}.json (05_map_extract_val.py, raw HD-map distances by token): 'Map ahead' "
                          "from these with the command rule instead of the labels' GT-cleaned map_context")
+    ap.add_argument("--with-accel", action="store_true",
+                    help="text route: 'accel' (ego_status[0], CAN bus forward acceleration m/s^2) in the Ego line "
+                         "(A plan, 2026-12-10). Train and evaluate with the same setting")
     ap.add_argument("--out", required=True)
     ap.add_argument("--meta-source", choices=["gt", "pred"], default="pred")
     ap.add_argument("--with-objects", action="store_true")
@@ -108,6 +111,18 @@ def main():
     if args.map_info and (args.no_map or args.packets):
         ap.error("--map-info fills the 'Map ahead' line of the text routes: use it with --pkl / --edump, without --no-map")
 
+    if args.with_accel and args.packets:
+        ap.error("--with-accel is for the text routes: use it with --pkl / --edump")
+    # the checkpoint's training args (train_language.py writes <out>/args.json, ckpt = <out>/best or <out>/last):
+    # the input format must match, else the LM reads a sentence shape it never saw
+    for _p in (Path(args.ckpt) / "args.json", Path(args.ckpt).parent / "args.json"):
+        if _p.exists():
+            _trained = bool(json.loads(_p.read_text()).get("with_accel", False))
+            if _trained != args.with_accel:
+                ap.error(f"{_p} says with_accel={_trained} but --with-accel is {'on' if args.with_accel else 'off'}: "
+                         "evaluate with the same input format as training")
+            break
+
     lang = load_language_package()
     from importlib import import_module
 
@@ -116,7 +131,7 @@ def main():
     split_meta = import_module(lang.__name__ + ".prompt").split_meta_action  # 12-class -> (lateral, longitudinal)
     if args.pkl:
         ds = lang.ReasonTextDataset(args.labels, args.pkl, validate=False, max_samples=args.max_samples,
-                                    with_map=not args.no_map, map_info=map_info)
+                                    with_map=not args.no_map, map_info=map_info, with_accel=args.with_accel)
     elif args.edump:
         from _compat import load_meta_action_module
 
@@ -124,7 +139,7 @@ def main():
             acc_ratio=args.meta_acc_ratio, dec_ratio=args.meta_dec_ratio, num_speed_steps=args.meta_speed_steps)
         ds = lang.EdumpTextDataset(args.labels, args.edump, plan=args.edump_plan, split=args.edump_split,
                                    validate=False, max_samples=args.max_samples, meta_head=rule_head,
-                                   with_map=not args.no_map, map_info=map_info)
+                                   with_map=not args.no_map, map_info=map_info, with_accel=args.with_accel)
     else:
         ds = lang.ReasonPacketDataset(
             args.labels, args.packets, meta_source=args.meta_source, with_objects=args.with_objects, lang=args.lang,
@@ -239,6 +254,7 @@ def main():
                    unknown_false_rate=mean(unk_false))
     if args.edump:
         summary.update(edump=args.edump, edump_plan=args.edump_plan, edump_missing_frame=ds.stats["missing_frame"])
+    summary.update(with_accel=args.with_accel, no_accel=ds.stats.get("no_accel"))
     if map_info is not None:
         summary.update(map_source="map_info", map_info_missing=ds.stats.get("no_map_context", 0))
     if args.rule_packets or args.edump:

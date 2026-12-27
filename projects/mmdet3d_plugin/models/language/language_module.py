@@ -126,6 +126,7 @@ class HFLanguageModule(LanguageModuleBase):
         load_in_4bit: bool = False,
         load_in_8bit: bool = False,
         device: Optional[str] = None,  # None: GPU if available for a head loaded here (an injected head stays put)
+        with_accel: Optional[bool] = None,  # text input has 'accel'; None: read from the checkpoint's args.json
     ):
         loaded_here = head is None
         if loaded_here:
@@ -136,9 +137,24 @@ class HFLanguageModule(LanguageModuleBase):
 
             head.to(device or ("cuda" if torch.cuda.is_available() else "cpu"))
         self.head = head.eval()
+        self.with_accel = self._trained_with_accel(ckpt_dir) if with_accel is None else bool(with_accel)
         self.lenient, self.max_new_tokens = lenient, max_new_tokens
         self.last_parse: List[ParseResult] = []
         self.num_fallback = 0
+
+    @staticmethod
+    def _trained_with_accel(ckpt_dir: Optional[str]) -> bool:
+        """train_language.py writes <out>/args.json; the checkpoint is <out>/best or <out>/last."""
+        import json
+        import os
+
+        if not ckpt_dir:
+            return False
+        for p in (os.path.join(ckpt_dir, "args.json"), os.path.join(os.path.dirname(os.path.normpath(ckpt_dir)), "args.json")):
+            if os.path.exists(p):
+                with open(p) as f:
+                    return bool(json.load(f).get("with_accel", False))
+        return False
 
     @staticmethod
     def _load_head(ckpt_dir: str, lm_path: str, load_in_4bit: bool, load_in_8bit: bool = False):
@@ -164,7 +180,8 @@ class HFLanguageModule(LanguageModuleBase):
         import torch
 
         if self.head.input_mode == "text":
-            batch = {"text": [x["text"] if "text" in x else scene_text_from_packet(x) for x in scene_inputs]}
+            batch = {"text": [x["text"] if "text" in x else scene_text_from_packet(x, with_accel=self.with_accel)
+                              for x in scene_inputs]}
         else:
             batch = {k: torch.stack([torch.as_tensor(x[k]) for x in scene_inputs]) for k in ("scene", "scene_mask", "scene_type", "traj")}
             batch["scene"], batch["traj"] = batch["scene"].float(), batch["traj"].float()
